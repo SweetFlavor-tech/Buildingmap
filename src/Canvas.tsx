@@ -5,7 +5,7 @@ import {
   beginGesture, cancelGesture, commit, endGesture, getState, isEditable, liveDoc, mapBuildings,
   newBuilding, redo, setUI, toast, undo, useStore,
 } from './store'
-import { bbox, centroid, closestOnSeg, dist, ensureCW, fmtM, fmtStuds, rotatePts, roundV, scalePts, signedArea } from './geometry'
+import { bbox, centroid, closestOnSeg, dist, ellipsePts, ensureCW, fmtM, fmtStuds, rotatePts, roundV, scalePts, signedArea } from './geometry'
 import { ANGLE_STEP_DEG, SNAP_PX, roleColor } from './constants'
 import { deleteSelection, duplicateSelection } from './actions'
 
@@ -23,6 +23,7 @@ type Gesture =
   | { kind: 'vertex'; id: string; i: number; moved: boolean }
   | { kind: 'box'; a: Vec; add: boolean }
   | { kind: 'rect'; a: Vec }
+  | { kind: 'circle'; c: Vec }
   | { kind: 'scale'; base: Doc; ids: string[]; anchor: Vec; corner: Vec }
   | { kind: 'rotate'; base: Doc; ids: string[]; c: Vec; a0: number }
 
@@ -70,6 +71,9 @@ export default function Canvas() {
   const [snapRes, setSnapRes] = useState<SnapResult | null>(null)
   const [boxSel, setBoxSel] = useState<{ a: Vec; b: Vec } | null>(null)
   const [rectDraft, setRectDraft] = useState<{ a: Vec; b: Vec } | null>(null)
+  const [circleDraft, setCircleDraft] = useState<{ c: Vec; rx: number; rz: number } | null>(null)
+  const circleRef = useRef(circleDraft)
+  circleRef.current = circleDraft
   const gest = useRef<Gesture | null>(null)
   const spaceDown = useRef(false)
   const lastDown = useRef({ t: 0, x: 0, y: 0 })
@@ -197,7 +201,7 @@ export default function Canvas() {
       const d = draftRef.current
       return snapPoint(w, { shift, alt, prev: d[d.length - 1], extra: d })
     }
-    if (tool === 'rect') return snapPoint(w, { shift: false, alt })
+    if (tool === 'rect' || tool === 'circle') return snapPoint(w, { shift: false, alt })
     return null
   }
 
@@ -213,7 +217,7 @@ export default function Canvas() {
     setUI({ selected: [b.id], selVertex: null })
     setDraft([])
   }
-  const cancelDraw = () => { setDraft([]); setRectDraft(null); if (gest.current?.kind === 'rect') gest.current = null }
+  const cancelDraw = () => { setDraft([]); setRectDraft(null); setCircleDraft(null); if (gest.current?.kind === 'rect' || gest.current?.kind === 'circle') gest.current = null }
 
   // ---------- เมาส์ ----------
   const onPointerDown = (e: RPointerEvent<SVGSVGElement>) => {
@@ -251,6 +255,13 @@ export default function Canvas() {
       const a = snapPoint(w, { shift: false, alt: e.altKey }).p
       gest.current = { kind: 'rect', a }
       setRectDraft({ a, b: a })
+      return
+    }
+    if (tool === 'circle') {
+      if (st.ui.layers.buildings.locked || !st.ui.layers.buildings.visible) { toast('เลเยอร์ตึกถูกซ่อนหรือล็อกอยู่'); return }
+      const c = snapPoint(w, { shift: false, alt: e.altKey }).p
+      gest.current = { kind: 'circle', c }
+      setCircleDraft({ c, rx: 0, rz: 0 })
       return
     }
 
@@ -358,6 +369,13 @@ export default function Canvas() {
         setRectDraft({ a: g.a, b })
         break
       }
+      case 'circle': {
+        const step = st.ui.snap
+        const rs = (v: number) => (step && !e.altKey ? Math.round(v / step) * step : Math.round(v * 10) / 10)
+        if (e.shiftKey) setCircleDraft({ c: g.c, rx: rs(Math.abs(w[0] - g.c[0])), rz: rs(Math.abs(w[1] - g.c[1])) })
+        else { const r = rs(dist(g.c, w)); setCircleDraft({ c: g.c, rx: r, rz: r }) }
+        break
+      }
       case 'scale': {
         let p = w
         const step = st.ui.snap
@@ -431,6 +449,17 @@ export default function Canvas() {
         setUI({ selected: [b.id], selVertex: null })
         break
       }
+      case 'circle': {
+        const c = circleRef.current
+        setCircleDraft(null)
+        if (!c) break
+        if (c.rx < 1 || c.rz < 1) { toast('ลากจากจุดกึ่งกลางออกไปเพื่อกำหนดรัศมี'); break }
+        const pts = ensureCW(ellipsePts(c.c, c.rx, c.rz, st.ui.circleSides).map(roundV))
+        const { doc: nd, b } = newBuilding(st.doc, pts)
+        commit(nd)
+        setUI({ selected: [b.id], selVertex: null })
+        break
+      }
     }
   }
   const boxRef = useRef(boxSel)
@@ -475,7 +504,7 @@ export default function Canvas() {
       return
     }
     if (c === 'Escape') {
-      if (draftRef.current.length || rectRef.current) cancelDraw()
+      if (draftRef.current.length || rectRef.current || circleRef.current) cancelDraw()
       else if (st.ui.selVertex) setUI({ selVertex: null })
       else if (st.ui.selected.length) setUI({ selected: [] })
       return
@@ -489,7 +518,7 @@ export default function Canvas() {
       return
     }
     if (e.shiftKey || e.altKey) return
-    const tools: Record<string, 'select' | 'polygon' | 'rect'> = { KeyV: 'select', KeyP: 'polygon', KeyR: 'rect' }
+    const tools: Record<string, 'select' | 'polygon' | 'rect' | 'circle'> = { KeyV: 'select', KeyP: 'polygon', KeyR: 'rect', KeyC: 'circle' }
     if (tools[c]) { cancelDraw(); setUI({ tool: tools[c] }); return }
     if (c === 'KeyF') { fitView(); return }
     const later: Record<string, string> = { KeyL: 'ถนน', KeyW: 'น้ำ', KeyT: 'รถไฟ', KeyS: 'แบ่งบล็อก', KeyM: 'วัดระยะ', Digit3: 'พรีวิว 3D' }
@@ -574,7 +603,7 @@ export default function Canvas() {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={() => { cancelGesture(); gest.current = null; setBoxSel(null); setRectDraft(null) }}
+        onPointerCancel={() => { cancelGesture(); gest.current = null; setBoxSel(null); setRectDraft(null); setCircleDraft(null) }}
         onPointerLeave={() => { if (!gest.current) { setMouse(null); setSnapRes(null) } }}
         onContextMenu={onContextMenu}
       >
@@ -662,7 +691,21 @@ export default function Canvas() {
           const f = S(gd.from), t = S(gd.at), dx = t[0] - f[0], dy = t[1] - f[1], L = Math.hypot(dx, dy) || 1
           return <line x1={f[0] - dx / L * 2000} y1={f[1] - dy / L * 2000} x2={f[0] + dx / L * 2000} y2={f[1] + dy / L * 2000} stroke={blue} strokeDasharray="6 4" strokeOpacity={0.8} pointerEvents="none" />
         })()}
-        {preview && (ui.tool === 'polygon' || ui.tool === 'rect') && !rectDraft && (() => {
+        {circleDraft && (() => {
+          const pts = ellipsePts(circleDraft.c, circleDraft.rx, circleDraft.rz, ui.circleSides).map(S)
+          const c = S(circleDraft.c)
+          const round = circleDraft.rx === circleDraft.rz
+          const label = round ? `r ${fmtStuds(circleDraft.rx)} · ⌀ ${fmtStuds(circleDraft.rx * 2)} studs (${fmtM(circleDraft.rx * 2)})` : `${fmtStuds(circleDraft.rx * 2)} × ${fmtStuds(circleDraft.rz * 2)} studs`
+          return (
+            <g pointerEvents="none">
+              <polygon points={pts.map((p) => p.join(',')).join(' ')} fill="#ff7a1a" fillOpacity={0.15} stroke="#ff7a1a" strokeWidth={2} />
+              {round && <line x1={c[0]} y1={c[1]} x2={c[0] + circleDraft.rx * view.s} y2={c[1]} stroke="#ff7a1a" strokeDasharray="4 3" />}
+              <circle cx={c[0]} cy={c[1]} r={3} fill="#ff7a1a" />
+              <text x={c[0]} y={c[1] - circleDraft.rz * view.s - 8} fontSize={11} textAnchor="middle" fill="#7a3300" stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }}>{label}</text>
+            </g>
+          )
+        })()}
+        {preview && (ui.tool === 'polygon' || ui.tool === 'rect' || ui.tool === 'circle') && !rectDraft && !circleDraft && (() => {
           const q = S(preview)
           const last = draft[draft.length - 1]
           let info = ''
@@ -693,6 +736,14 @@ export default function Canvas() {
         <div className="ml-auto mt-0.5 h-1.5 border-x-2 border-b-2 border-neutral-800" style={{ width: scaleBar.px }} />
       </div>
       <Hint tool={ui.tool} drafting={draft.length > 0} />
+      {ui.tool === 'circle' && (
+        <label className="absolute top-12 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-lumina bg-white px-2 py-1 text-xs shadow-sm" title="มากขึ้น = กลมขึ้น แต่จุดยอดเยอะขึ้น">
+          จำนวนด้านของวงกลม
+          <select className="rounded border border-neutral-300 px-1 outline-none" value={ui.circleSides} onChange={(e) => setUI({ circleSides: +e.target.value })}>
+            {[8, 12, 16, 24, 32, 48, 64].map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
+      )}
     </div>
   )
 }
@@ -705,6 +756,8 @@ function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
         : 'ตึกหลายเหลี่ยม: คลิกวางจุดแรก (snap จุดยอด/ขอบตึกอื่น มีเส้นนำสีฟ้า)'
       : tool === 'rect'
         ? 'ลากเป็นกรอบเพื่อสร้างตึก · Shift = จัตุรัส · หมุนได้ด้วยตัวจับวงกลมหลังเลือก'
+        : tool === 'circle'
+        ? 'ลากจากจุดกึ่งกลางออกไป = วงกลม · Shift = วงรี · Alt ปิด snap'
         : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากกรอบ · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
   return <div className="pointer-events-none absolute top-2 left-1/2 max-w-[80%] -translate-x-1/2 rounded-md border border-neutral-300 bg-white/90 px-3 py-1 text-center text-xs text-neutral-600">{t}</div>
 }

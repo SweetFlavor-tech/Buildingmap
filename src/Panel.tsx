@@ -168,7 +168,7 @@ function NoSelection() {
   return (
     <>
       <H>ผังเมือง</H>
-      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> วาดตึกหลายเหลี่ยม, <b>R</b> ตึกสี่เหลี่ยม, <b>V</b> เลือก</p>
+      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> วาดตึกหลายเหลี่ยม, <b>R</b> ตึกสี่เหลี่ยม, <b>C</b> ตึกวงกลม, <b>V</b> เลือก</p>
       <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">
         ขนาดแผนที่ {doc.size.w} × {doc.size.h} studs (≈ {fmtM(doc.size.w)} × {fmtM(doc.size.h)})<br />
         ตึกทั้งหมด {doc.buildings.length} หลัง

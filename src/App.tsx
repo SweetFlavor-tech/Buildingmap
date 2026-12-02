@@ -12,6 +12,7 @@ const TOOLS: { key: Tool; label: string; icon: string; kbd: string }[] = [
   { key: 'select', label: 'เลือก', icon: '↖', kbd: 'V' },
   { key: 'polygon', label: 'หลายเหลี่ยม', icon: '⬠', kbd: 'P' },
   { key: 'rect', label: 'สี่เหลี่ยม', icon: '▭', kbd: 'R' },
+  { key: 'circle', label: 'วงกลม', icon: '○', kbd: 'C' },
 ]
 
 function TB({ children, onClick, on, title, disabled }: { children: ReactNode; onClick: () => void; on?: boolean; title?: string; disabled?: boolean }) {
@@ -104,12 +105,12 @@ export default function App() {
           </TB>
         ))}
         <span className="mx-0.5 h-6 w-px shrink-0 bg-neutral-300" />
-        <TB title="ย้อนกลับ (Ctrl+Z)" disabled={!past} onClick={undo}>↶ ย้อน</TB>
-        <TB title="ทำซ้ำ (Ctrl+Y)" disabled={!future} onClick={redo}>↷ ทำซ้ำ</TB>
+        <TB title="ย้อนกลับ (Ctrl+Z)" disabled={!past} onClick={undo}>↶<span className="hidden 2xl:inline"> ย้อน</span></TB>
+        <TB title="ทำซ้ำ (Ctrl+Y)" disabled={!future} onClick={redo}>↷<span className="hidden 2xl:inline"> ทำซ้ำ</span></TB>
         <span className="mx-0.5 h-6 w-px shrink-0 bg-neutral-300" />
         <TB on={ui.grid} title="เปิด/ปิดตาราง" onClick={() => setUI({ grid: !ui.grid })}>▦ กริด</TB>
         <label className="flex h-8 items-center gap-1 rounded-md border border-neutral-300 bg-white px-2 text-sm whitespace-nowrap" title="ระยะ snap (กด Alt ค้างเพื่อปิดชั่วคราว)">
-          🧲 snap
+          🧲<span className="hidden 2xl:inline"> snap</span>
           <select className="bg-transparent outline-none" value={ui.snap} onChange={(e) => setUI({ snap: +e.target.value as SnapStep })}>
             <option value={0}>ปิด</option><option value={1}>1</option><option value={5}>5</option><option value={10}>10</option>
           </select>
@@ -117,7 +118,7 @@ export default function App() {
         <TB title="ดูทั้งแผนที่ (F)" onClick={() => window.dispatchEvent(new Event('nl-fit'))}>⤢</TB>
         <TB title="ตั้งค่า" onClick={() => setUI({ showSettings: true })}>⚙️</TB>
         <span className="flex-1" />
-        <span className="mr-1 hidden text-xs whitespace-nowrap text-neutral-500 xl:inline">{savedAt ? `บันทึก ${fmtTime(savedAt)}${dirty ? ' •' : ''}` : dirty ? 'ยังไม่ได้บันทึก' : ''}</span>
+        <span className="mr-1 hidden text-xs whitespace-nowrap text-neutral-500 2xl:inline">{savedAt ? `บันทึก ${fmtTime(savedAt)}${dirty ? ' •' : ''}` : dirty ? 'ยังไม่ได้บันทึก' : ''}</span>
         <TB title="นำเข้าไฟล์ JSON" onClick={() => fileRef.current?.click()}>⬆ นำเข้า</TB>
         <TB title="คัดลอก JSON ไปคลิปบอร์ด" onClick={onCopy}>📋 คัดลอก</TB>
         <button onClick={onExport} className="flex h-8 items-center rounded-md bg-lumina px-3 text-sm font-semibold whitespace-nowrap text-white hover:bg-lumina-dark">⬇ ส่งออก JSON</button>

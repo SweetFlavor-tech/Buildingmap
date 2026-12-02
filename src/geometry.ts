@@ -86,6 +86,16 @@ export function scalePts(pts: Vec[], anchor: Vec, sx: number, sz: number): Vec[]
   return pts.map(([x, z]) => [anchor[0] + (x - anchor[0]) * sx, anchor[1] + (z - anchor[1]) * sz] as Vec)
 }
 
+/** จุดรอบวงกลม/วงรี (n ด้าน) เรียงตามเข็มนาฬิกา มีจุดตรงแกน X/Z เมื่อ n หาร 4 ลงตัว */
+export function ellipsePts(c: Vec, rx: number, rz: number, n: number): Vec[] {
+  const out: Vec[] = []
+  for (let i = 0; i < n; i++) {
+    const a = (2 * Math.PI * i) / n
+    out.push([c[0] + rx * Math.cos(a), c[1] + rz * Math.sin(a)])
+  }
+  return out
+}
+
 export const fmtStuds = (v: number) => (Math.abs(v) >= 100 ? Math.round(v).toString() : (Math.round(v * 10) / 10).toString())
 export const fmtM = (studs: number) => {
   const m = studs * STUD_M
