@@ -1,0 +1,710 @@
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { PointerEvent as RPointerEvent, MouseEvent as RMouseEvent } from 'react'
+import type { Building, Doc, Vec } from './types'
+import {
+  beginGesture, cancelGesture, commit, endGesture, getState, isEditable, liveDoc, mapBuildings,
+  newBuilding, redo, setUI, toast, undo, useStore,
+} from './store'
+import { bbox, centroid, closestOnSeg, dist, ensureCW, fmtM, fmtStuds, rotatePts, roundV, scalePts, signedArea } from './geometry'
+import { ANGLE_STEP_DEG, SNAP_PX, roleColor } from './constants'
+import { deleteSelection, duplicateSelection } from './actions'
+
+type Guide =
+  | { kind: 'vertex'; at: Vec }
+  | { kind: 'edge'; a: Vec; b: Vec; at: Vec }
+  | { kind: 'align'; at: Vec; lines: [Vec, Vec][] }
+  | { kind: 'angle'; from: Vec; at: Vec }
+
+interface SnapResult { p: Vec; guide?: Guide }
+
+type Gesture =
+  | { kind: 'pan'; sx: number; sy: number; vx: number; vy: number }
+  | { kind: 'move'; start: Vec; base: Doc; ids: string[]; moved: boolean; sx: number; sy: number }
+  | { kind: 'vertex'; id: string; i: number; moved: boolean }
+  | { kind: 'box'; a: Vec; add: boolean }
+  | { kind: 'rect'; a: Vec }
+  | { kind: 'scale'; base: Doc; ids: string[]; anchor: Vec; corner: Vec }
+  | { kind: 'rotate'; base: Doc; ids: string[]; c: Vec; a0: number }
+
+const centroidCache = new WeakMap<Vec[], Vec>()
+const cachedCentroid = (pts: Vec[]) => {
+  let c = centroidCache.get(pts)
+  if (!c) { c = centroid(pts); centroidCache.set(pts, c) }
+  return c
+}
+const ptsAttr = (pts: Vec[]) => pts.map((p) => p[0] + ',' + p[1]).join(' ')
+
+const BuildingShape = memo(function BuildingShape({ b, selected }: { b: Building; selected: boolean }) {
+  const pts = ptsAttr(b.points)
+  return (
+    <g>
+      {selected && <polygon points={pts} fill="none" stroke="#2f80ff" strokeWidth={6} strokeOpacity={0.45} vectorEffect="non-scaling-stroke" strokeLinejoin="round" pointerEvents="none" />}
+      <polygon
+        data-bid={b.id}
+        points={pts}
+        fill={roleColor(b.role)}
+        fillOpacity={b.locked ? 0.6 : 0.92}
+        stroke={b.accent}
+        strokeWidth={selected ? 2.4 : 1.6}
+        strokeDasharray={b.climbable ? undefined : '6 4'}
+        vectorEffect="non-scaling-stroke"
+        strokeLinejoin="round"
+      />
+    </g>
+  )
+})
+
+export default function Canvas() {
+  const doc = useStore((s) => s.doc)
+  const ui = useStore((s) => s.ui)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const svgRef = useRef<SVGSVGElement>(null)
+  const [size, setSize] = useState({ w: 0, h: 0 })
+  const [view, setView] = useState({ s: 0.3, x: 0, y: 0 })
+  const vref = useRef(view)
+  vref.current = view
+  const [mouse, setMouse] = useState<Vec | null>(null)
+  const [draft, setDraft] = useState<Vec[]>([])
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const [snapRes, setSnapRes] = useState<SnapResult | null>(null)
+  const [boxSel, setBoxSel] = useState<{ a: Vec; b: Vec } | null>(null)
+  const [rectDraft, setRectDraft] = useState<{ a: Vec; b: Vec } | null>(null)
+  const gest = useRef<Gesture | null>(null)
+  const spaceDown = useRef(false)
+  const lastDown = useRef({ t: 0, x: 0, y: 0 })
+  const lastRaw = useRef<{ w: Vec; shift: boolean; alt: boolean } | null>(null)
+  const fitted = useRef(false)
+
+  const layer = ui.layers.buildings
+  const visible = useMemo(() => (layer.visible ? doc.buildings.filter((b) => !b.hidden) : []), [doc.buildings, layer.visible])
+  const selSet = useMemo(() => new Set(ui.selected), [ui.selected])
+
+  // ---------- ขนาดและมุมมอง ----------
+  useLayoutEffect(() => {
+    const el = wrapRef.current!
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect()
+      setSize({ w: r.width, h: r.height })
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  const fitView = () => {
+    const { w, h } = sizeRef.current
+    if (!w || !h) return
+    const d = getState().doc
+    setView({ s: Math.min(w / (d.size.w * 1.1), h / (d.size.h * 1.1)), x: w / 2, y: h / 2 })
+  }
+  const sizeRef = useRef(size)
+  sizeRef.current = size
+  useEffect(() => {
+    if (!fitted.current && size.w && size.h) { fitted.current = true; fitView() }
+  }, [size.w, size.h])
+  useEffect(() => {
+    const onFit = () => fitView()
+    window.addEventListener('nl-fit', onFit)
+    return () => window.removeEventListener('nl-fit', onFit)
+  }, [])
+
+  const minS = () => Math.min(sizeRef.current.w, sizeRef.current.h) / (Math.max(getState().doc.size.w, getState().doc.size.h) * 4)
+  const zoomAt = (sx: number, sy: number, f: number) => {
+    setView((v) => {
+      const s = Math.min(60, Math.max(minS(), v.s * f))
+      const wx = (sx - v.x) / v.s, wz = (sy - v.y) / v.s
+      return { s, x: sx - wx * s, y: sy - wz * s }
+    })
+  }
+  useEffect(() => {
+    const svg = svgRef.current!
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const r = svg.getBoundingClientRect()
+      const k = e.deltaMode === 1 ? 0.05 : 0.0015
+      zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * k * (e.ctrlKey ? 3 : 1)))
+    }
+    svg.addEventListener('wheel', onWheel, { passive: false })
+    return () => svg.removeEventListener('wheel', onWheel)
+  }, [])
+
+  const screenPt = (e: { clientX: number; clientY: number }): Vec => {
+    const r = svgRef.current!.getBoundingClientRect()
+    return [e.clientX - r.left, e.clientY - r.top]
+  }
+  const toWorld = (sp: Vec): Vec => {
+    const v = vref.current
+    return [(sp[0] - v.x) / v.s, (sp[1] - v.y) / v.s]
+  }
+  const S = (p: Vec): Vec => [view.x + p[0] * view.s, view.y + p[1] * view.s]
+
+  // ---------- ระบบ snap ----------
+  function snapPoint(raw: Vec, o: { shift: boolean; alt: boolean; prev?: Vec; excl?: { id: string; i: number }; extra?: Vec[] }): SnapResult {
+    const st = getState()
+    const step = st.ui.snap
+    const tol = SNAP_PX / vref.current.s
+    const half = { w: st.doc.size.w / 2, h: st.doc.size.h / 2 }
+    const clampP = (p: Vec): Vec => [Math.max(-half.w, Math.min(half.w, p[0])), Math.max(-half.h, Math.min(half.h, p[1]))]
+    if (o.shift && o.prev) {
+      const a = Math.PI * ANGLE_STEP_DEG / 180
+      const ang = Math.round(Math.atan2(raw[1] - o.prev[1], raw[0] - o.prev[0]) / a) * a
+      let len = dist(o.prev, raw)
+      if (step && !o.alt) len = Math.round(len / step) * step
+      const p = clampP([o.prev[0] + Math.cos(ang) * len, o.prev[1] + Math.sin(ang) * len])
+      return { p, guide: { kind: 'angle', from: o.prev, at: p } }
+    }
+    if (o.alt) return { p: clampP(raw) }
+    const bs = st.ui.layers.buildings.visible ? st.doc.buildings.filter((b) => !b.hidden) : []
+    // 1) จุดยอด
+    let best: Vec | null = null, bd = tol
+    const verts: Vec[] = []
+    for (const b of bs) b.points.forEach((p, i) => { if (!(o.excl && o.excl.id === b.id && o.excl.i === i)) verts.push(p) })
+    if (o.extra) verts.push(...o.extra)
+    for (const v of verts) { const d = dist(v, raw); if (d < bd) { bd = d; best = v } }
+    if (best) return { p: [best[0], best[1]], guide: { kind: 'vertex', at: best } }
+    // 2) ขอบ
+    let eb: { q: Vec; a: Vec; b: Vec } | null = null
+    bd = tol
+    for (const b of bs) {
+      const n = b.points.length
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n
+        if (o.excl && o.excl.id === b.id && (o.excl.i === i || o.excl.i === j)) continue
+        const r = closestOnSeg(raw, b.points[i], b.points[j])
+        if (r.d < bd) { bd = r.d; eb = { q: r.q, a: b.points[i], b: b.points[j] } }
+      }
+    }
+    if (eb) return { p: eb.q, guide: { kind: 'edge', a: eb.a, b: eb.b, at: eb.q } }
+    // 3) ตาราง + แนวตรงกับจุดยอดอื่น (เส้นนำ)
+    let p: Vec = step ? [Math.round(raw[0] / step) * step, Math.round(raw[1] / step) * step] : [raw[0], raw[1]]
+    let ax: Vec | null = null, az: Vec | null = null, dx = tol, dz = tol
+    for (const v of verts) {
+      const ddx = Math.abs(v[0] - raw[0]), ddz = Math.abs(v[1] - raw[1])
+      if (ddx < dx) { dx = ddx; ax = v }
+      if (ddz < dz) { dz = ddz; az = v }
+    }
+    if (ax) p = [ax[0], p[1]]
+    if (az) p = [p[0], az[1]]
+    p = clampP(p)
+    const lines: [Vec, Vec][] = []
+    if (ax) lines.push([ax, p])
+    if (az) lines.push([az, p])
+    return { p, guide: lines.length ? { kind: 'align', at: p, lines } : undefined }
+  }
+
+  const previewFor = (w: Vec, shift: boolean, alt: boolean): SnapResult | null => {
+    const tool = getState().ui.tool
+    if (tool === 'polygon') {
+      const d = draftRef.current
+      return snapPoint(w, { shift, alt, prev: d[d.length - 1], extra: d })
+    }
+    if (tool === 'rect') return snapPoint(w, { shift: false, alt })
+    return null
+  }
+
+  // ---------- จบรูปหลายเหลี่ยม ----------
+  function closePolygon() {
+    let pts = draftRef.current.map(roundV)
+    pts = pts.filter((p, i) => i === 0 || dist(p, pts[i - 1]) > 0.01)
+    if (pts.length > 2 && dist(pts[0], pts[pts.length - 1]) < 0.01) pts.pop()
+    if (pts.length < 3) { toast('ต้องมีอย่างน้อย 3 จุด'); return }
+    if (Math.abs(signedArea(pts)) < 1) { toast('รูปเล็กเกินไป'); return }
+    const { doc: nd, b } = newBuilding(getState().doc, ensureCW(pts))
+    commit(nd)
+    setUI({ selected: [b.id], selVertex: null })
+    setDraft([])
+  }
+  const cancelDraw = () => { setDraft([]); setRectDraft(null); if (gest.current?.kind === 'rect') gest.current = null }
+
+  // ---------- เมาส์ ----------
+  const onPointerDown = (e: RPointerEvent<SVGSVGElement>) => {
+    const sp = screenPt(e), w = toWorld(sp)
+    const now = performance.now()
+    const dbl = now - lastDown.current.t < 350 && Math.hypot(sp[0] - lastDown.current.x, sp[1] - lastDown.current.y) < 6
+    lastDown.current = dbl ? { t: 0, x: 0, y: 0 } : { t: now, x: sp[0], y: sp[1] }
+    const target = e.target as Element
+    const handle = target.closest('[data-h]')?.getAttribute('data-h') ?? null
+    const bid = target.closest('[data-bid]')?.getAttribute('data-bid') ?? null
+    if (e.button === 1 || (e.button === 0 && spaceDown.current) || (e.button === 2 && !handle)) {
+      svgRef.current!.setPointerCapture(e.pointerId)
+      gest.current = { kind: 'pan', sx: sp[0], sy: sp[1], vx: vref.current.x, vy: vref.current.y }
+      return
+    }
+    if (e.button !== 0) return
+    svgRef.current!.setPointerCapture(e.pointerId)
+    const st = getState()
+    const tool = st.ui.tool
+
+    if (tool === 'polygon') {
+      if (st.ui.layers.buildings.locked || !st.ui.layers.buildings.visible) { toast('เลเยอร์ตึกถูกซ่อนหรือล็อกอยู่'); return }
+      const d = draftRef.current
+      const r = snapPoint(w, { shift: e.shiftKey, alt: e.altKey, prev: d[d.length - 1], extra: d })
+      if (d.length >= 3) {
+        const f = S(d[0])
+        if (Math.hypot(f[0] - sp[0], f[1] - sp[1]) <= SNAP_PX || dbl) { closePolygon(); return }
+      }
+      const last = d[d.length - 1]
+      if (!last || dist(last, r.p) > 0.01) setDraft([...d, r.p])
+      return
+    }
+    if (tool === 'rect') {
+      if (st.ui.layers.buildings.locked || !st.ui.layers.buildings.visible) { toast('เลเยอร์ตึกถูกซ่อนหรือล็อกอยู่'); return }
+      const a = snapPoint(w, { shift: false, alt: e.altKey }).p
+      gest.current = { kind: 'rect', a }
+      setRectDraft({ a, b: a })
+      return
+    }
+
+    // ---- เครื่องมือเลือก ----
+    const sel = st.ui.selected
+    const selB = st.doc.buildings.filter((b) => sel.includes(b.id))
+    const editable = selB.length > 0 && selB.every(isEditable)
+    if (handle && editable) {
+      if (handle.startsWith('v:')) {
+        const i = +handle.slice(2)
+        setUI({ selVertex: { id: sel[0], i } })
+        beginGesture()
+        gest.current = { kind: 'vertex', id: sel[0], i, moved: false }
+        return
+      }
+      const bb = bbox(selB.map((b) => b.points))
+      const corners: Vec[] = [[bb.minX, bb.minZ], [bb.maxX, bb.minZ], [bb.maxX, bb.maxZ], [bb.minX, bb.maxZ]]
+      beginGesture()
+      if (handle.startsWith('s:')) {
+        const c = +handle.slice(2)
+        gest.current = { kind: 'scale', base: st.doc, ids: sel, corner: corners[c], anchor: corners[(c + 2) % 4] }
+      } else if (handle === 'rot') {
+        const c: Vec = [(bb.minX + bb.maxX) / 2, (bb.minZ + bb.maxZ) / 2]
+        gest.current = { kind: 'rotate', base: st.doc, ids: sel, c, a0: Math.atan2(w[1] - c[1], w[0] - c[0]) }
+      }
+      return
+    }
+    // ดับเบิลคลิกบนขอบ = เพิ่มจุด
+    if (dbl && selB.length === 1 && editable) {
+      const b = selB[0]
+      const tol = (SNAP_PX + 2) / vref.current.s
+      let best = -1, bd = tol, q: Vec = [0, 0]
+      for (let i = 0; i < b.points.length; i++) {
+        const r = closestOnSeg(w, b.points[i], b.points[(i + 1) % b.points.length])
+        if (r.d < bd) { bd = r.d; best = i; q = r.q }
+      }
+      if (best >= 0) {
+        const pts = [...b.points]
+        pts.splice(best + 1, 0, roundV(q))
+        commit(mapBuildings(st.doc, [b.id], (x) => ({ ...x, points: pts })))
+        setUI({ selVertex: { id: b.id, i: best + 1 } })
+        beginGesture()
+        gest.current = { kind: 'vertex', id: b.id, i: best + 1, moved: false }
+        return
+      }
+    }
+    const hit = bid ? st.doc.buildings.find((b) => b.id === bid) : null
+    if (hit && !st.ui.layers.buildings.locked) {
+      let ids = sel
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        ids = sel.includes(hit.id) ? sel.filter((x) => x !== hit.id) : [...sel, hit.id]
+        setUI({ selected: ids, selVertex: null })
+        return
+      }
+      if (!sel.includes(hit.id)) { ids = [hit.id]; setUI({ selected: ids, selVertex: null }) }
+      else if (st.ui.selVertex) setUI({ selVertex: null })
+      const movable = st.doc.buildings.filter((b) => ids.includes(b.id) && isEditable(b)).map((b) => b.id)
+      if (movable.length) {
+        beginGesture()
+        gest.current = { kind: 'move', start: w, base: getState().doc, ids: movable, moved: false, sx: sp[0], sy: sp[1] }
+      }
+      return
+    }
+    if (!e.shiftKey && (sel.length || st.ui.selVertex)) setUI({ selected: [], selVertex: null })
+    gest.current = { kind: 'box', a: w, add: e.shiftKey }
+    setBoxSel({ a: w, b: w })
+  }
+
+  const onPointerMove = (e: RPointerEvent<SVGSVGElement>) => {
+    const sp = screenPt(e), w = toWorld(sp)
+    setMouse(w)
+    lastRaw.current = { w, shift: e.shiftKey, alt: e.altKey }
+    const g = gest.current
+    if (!g) { setSnapRes(previewFor(w, e.shiftKey, e.altKey)); return }
+    const st = getState()
+    switch (g.kind) {
+      case 'pan':
+        setView((v) => ({ ...v, x: g.vx + sp[0] - g.sx, y: g.vy + sp[1] - g.sy }))
+        break
+      case 'move': {
+        if (!g.moved && Math.hypot(sp[0] - g.sx, sp[1] - g.sy) < 3) return
+        g.moved = true
+        let dx = w[0] - g.start[0], dz = w[1] - g.start[1]
+        const step = st.ui.snap
+        if (step && !e.altKey) { dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step }
+        liveDoc(mapBuildings(g.base, g.ids, (b) => ({ ...b, points: b.points.map((p) => [p[0] + dx, p[1] + dz] as Vec) })))
+        break
+      }
+      case 'vertex': {
+        const r = snapPoint(w, { shift: false, alt: e.altKey, excl: { id: g.id, i: g.i } })
+        g.moved = true
+        setSnapRes(r)
+        liveDoc(mapBuildings(st.doc, [g.id], (b) => { const pts = [...b.points]; pts[g.i] = r.p; return { ...b, points: pts } }))
+        break
+      }
+      case 'box':
+        setBoxSel({ a: g.a, b: w })
+        break
+      case 'rect': {
+        let b = snapPoint(w, { shift: false, alt: e.altKey }).p
+        if (e.shiftKey) {
+          const s = Math.max(Math.abs(b[0] - g.a[0]), Math.abs(b[1] - g.a[1]))
+          b = [g.a[0] + Math.sign(b[0] - g.a[0] || 1) * s, g.a[1] + Math.sign(b[1] - g.a[1] || 1) * s]
+        }
+        setRectDraft({ a: g.a, b })
+        break
+      }
+      case 'scale': {
+        let p = w
+        const step = st.ui.snap
+        if (step && !e.altKey) p = [Math.round(p[0] / step) * step, Math.round(p[1] / step) * step]
+        const ddx = g.corner[0] - g.anchor[0], ddz = g.corner[1] - g.anchor[1]
+        let sx = ddx ? (p[0] - g.anchor[0]) / ddx : 1
+        let sz = ddz ? (p[1] - g.anchor[1]) / ddz : 1
+        if (e.shiftKey) { const u = Math.max(Math.abs(sx), Math.abs(sz)); sx = u * Math.sign(sx || 1); sz = u * Math.sign(sz || 1) }
+        const fix = (v: number) => (Math.abs(v) < 0.01 ? 0.01 * Math.sign(v || 1) : v)
+        sx = fix(sx); sz = fix(sz)
+        liveDoc(mapBuildings(g.base, g.ids, (b) => ({ ...b, points: ensureCW(scalePts(b.points, g.anchor, sx, sz)) })))
+        break
+      }
+      case 'rotate': {
+        let a = Math.atan2(w[1] - g.c[1], w[0] - g.c[0]) - g.a0
+        if (e.shiftKey) { const st15 = Math.PI * ANGLE_STEP_DEG / 180; a = Math.round(a / st15) * st15 }
+        liveDoc(mapBuildings(g.base, g.ids, (b) => ({ ...b, points: rotatePts(b.points, g.c, a) })))
+        setSnapRes({ p: w, guide: undefined })
+        rotDeg.current = (a * 180) / Math.PI
+        break
+      }
+    }
+  }
+  const rotDeg = useRef(0)
+
+  const onPointerUp = (e: RPointerEvent<SVGSVGElement>) => {
+    const g = gest.current
+    gest.current = null
+    if (!g) return
+    const st = getState()
+    switch (g.kind) {
+      case 'move':
+        if (g.moved) {
+          liveDoc(mapBuildings(st.doc, g.ids, (b) => ({ ...b, points: b.points.map(roundV) })))
+          endGesture()
+        } else cancelGesture()
+        break
+      case 'vertex':
+        if (g.moved) {
+          liveDoc(mapBuildings(st.doc, [g.id], (b) => ({ ...b, points: ensureCW(b.points.map(roundV)) })))
+          endGesture()
+        } else cancelGesture()
+        setSnapRes(null)
+        break
+      case 'scale': case 'rotate':
+        liveDoc(mapBuildings(st.doc, g.ids, (b) => ({ ...b, points: b.points.map(roundV) })))
+        endGesture()
+        setSnapRes(null)
+        break
+      case 'box': {
+        const b = boxRef.current
+        setBoxSel(null)
+        if (!b) break
+        const minX = Math.min(b.a[0], b.b[0]), maxX = Math.max(b.a[0], b.b[0]), minZ = Math.min(b.a[1], b.b[1]), maxZ = Math.max(b.a[1], b.b[1])
+        if ((maxX - minX) * vref.current.s < 3 && (maxZ - minZ) * vref.current.s < 3) break
+        const inside = (p: Vec) => p[0] >= minX && p[0] <= maxX && p[1] >= minZ && p[1] <= maxZ
+        const found = visible.filter((x) => x.points.some(inside) || inside(cachedCentroid(x.points))).map((x) => x.id)
+        const ids = g.add ? Array.from(new Set([...st.ui.selected, ...found])) : found
+        setUI({ selected: ids, selVertex: null })
+        break
+      }
+      case 'rect': {
+        const r = rectRef.current
+        setRectDraft(null)
+        if (!r) break
+        const w = Math.abs(r.b[0] - r.a[0]), h = Math.abs(r.b[1] - r.a[1])
+        if (w < 1 || h < 1) { if (e.type === 'pointerup') toast('ลากเป็นกรอบเพื่อสร้างตึกสี่เหลี่ยม'); break }
+        const pts: Vec[] = ensureCW([[r.a[0], r.a[1]], [r.b[0], r.a[1]], [r.b[0], r.b[1]], [r.a[0], r.b[1]]].map((p) => roundV(p as Vec)))
+        const { doc: nd, b } = newBuilding(st.doc, pts)
+        commit(nd)
+        setUI({ selected: [b.id], selVertex: null })
+        break
+      }
+    }
+  }
+  const boxRef = useRef(boxSel)
+  boxRef.current = boxSel
+  const rectRef = useRef(rectDraft)
+  rectRef.current = rectDraft
+
+  const onContextMenu = (e: RMouseEvent) => {
+    e.preventDefault()
+    const h = (e.target as Element).closest('[data-h]')?.getAttribute('data-h')
+    if (h?.startsWith('v:')) deleteVertex(+h.slice(2))
+  }
+  function deleteVertex(i: number) {
+    const st = getState()
+    const b = st.doc.buildings.find((x) => x.id === st.ui.selected[0])
+    if (!b || !isEditable(b)) return
+    if (b.points.length <= 3) { toast('ตึกต้องมีอย่างน้อย 3 จุด'); return }
+    commit(mapBuildings(st.doc, [b.id], (x) => ({ ...x, points: x.points.filter((_, k) => k !== i) })))
+    setUI({ selVertex: null })
+  }
+
+  // ---------- คีย์บอร์ด (ใช้ e.code จึงใช้ได้แม้เปิดภาษาไทย) ----------
+  const keyRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  keyRef.current = (e: KeyboardEvent) => {
+    const a = document.activeElement as HTMLInputElement | null
+    if (a && (a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || (a.tagName === 'INPUT' && /^(text|number|search|)$/.test(a.type)))) {
+      if (e.key === 'Escape') a.blur()
+      return
+    }
+    const c = e.code, ctrl = e.ctrlKey || e.metaKey
+    const st = getState()
+    if (ctrl && c === 'KeyZ') { e.preventDefault(); if (e.shiftKey) redo(); else if (draftRef.current.length) setDraft(draftRef.current.slice(0, -1)); else undo(); return }
+    if (ctrl && (c === 'KeyY' || c === 'KeyX')) { e.preventDefault(); redo(); return }
+    if (ctrl && c === 'KeyD') { e.preventDefault(); duplicateSelection(); return }
+    if (ctrl && c === 'KeyA') { e.preventDefault(); setUI({ tool: 'select', selected: visible.filter((b) => !b.locked).map((b) => b.id), selVertex: null }); return }
+    if (ctrl) return
+    if (c === 'Space') { e.preventDefault(); spaceDown.current = true; return }
+    if (c === 'ShiftLeft' || c === 'ShiftRight' || c === 'AltLeft' || c === 'AltRight') {
+      if (c.startsWith('Alt')) e.preventDefault()
+      const lr = lastRaw.current
+      if (lr && !gest.current) setSnapRes(previewFor(lr.w, e.shiftKey, e.altKey))
+      return
+    }
+    if (c === 'Escape') {
+      if (draftRef.current.length || rectRef.current) cancelDraw()
+      else if (st.ui.selVertex) setUI({ selVertex: null })
+      else if (st.ui.selected.length) setUI({ selected: [] })
+      return
+    }
+    if (c === 'Enter' || c === 'NumpadEnter') { if (draftRef.current.length) closePolygon(); return }
+    if (c === 'Backspace' || c === 'Delete') {
+      e.preventDefault()
+      if (draftRef.current.length) { setDraft(draftRef.current.slice(0, -1)); return }
+      if (st.ui.selVertex) { deleteVertex(st.ui.selVertex.i); return }
+      deleteSelection()
+      return
+    }
+    if (e.shiftKey || e.altKey) return
+    const tools: Record<string, 'select' | 'polygon' | 'rect'> = { KeyV: 'select', KeyP: 'polygon', KeyR: 'rect' }
+    if (tools[c]) { cancelDraw(); setUI({ tool: tools[c] }); return }
+    if (c === 'KeyF') { fitView(); return }
+    const later: Record<string, string> = { KeyL: 'ถนน', KeyW: 'น้ำ', KeyT: 'รถไฟ', KeyS: 'แบ่งบล็อก', KeyM: 'วัดระยะ', Digit3: 'พรีวิว 3D' }
+    if (later[c]) toast(`${later[c]} จะมาในเฟสถัดไป`)
+  }
+  useEffect(() => {
+    const kd = (e: KeyboardEvent) => keyRef.current(e)
+    const ku = (e: KeyboardEvent) => {
+      if (e.code === 'Space') spaceDown.current = false
+      if (e.code.startsWith('Shift') || e.code.startsWith('Alt')) {
+        const lr = lastRaw.current
+        if (lr && !gest.current) setSnapRes(previewFor(lr.w, e.shiftKey, e.altKey))
+      }
+    }
+    const blur = () => { spaceDown.current = false }
+    window.addEventListener('keydown', kd)
+    window.addEventListener('keyup', ku)
+    window.addEventListener('blur', blur)
+    return () => { window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku); window.removeEventListener('blur', blur) }
+  }, [])
+  // เปลี่ยนเครื่องมือ → ล้างภาพร่าง
+  useEffect(() => { if (ui.tool !== 'polygon') setDraft([]); setSnapRes(null) }, [ui.tool])
+
+  // ---------- วาด ----------
+  const half = { w: doc.size.w / 2, h: doc.size.h / 2 }
+  const grid = useMemo(() => {
+    if (!ui.grid || !size.w) return null
+    const s = view.s
+    const x0 = Math.max(-half.w, -view.x / s), x1 = Math.min(half.w, (size.w - view.x) / s)
+    const z0 = Math.max(-half.h, -view.y / s), z1 = Math.min(half.h, (size.h - view.y) / s)
+    if (x1 <= x0 || z1 <= z0) return null
+    const mk = (step: number) => {
+      let d = ''
+      for (let x = Math.ceil(x0 / step) * step; x <= x1; x += step) { const px = Math.round(view.x + x * s) + 0.5; d += `M${px} ${view.y + z0 * s}V${view.y + z1 * s}` }
+      for (let z = Math.ceil(z0 / step) * step; z <= z1; z += step) { const py = Math.round(view.y + z * s) + 0.5; d += `M${view.x + x0 * s} ${py}H${view.x + x1 * s}` }
+      return d
+    }
+    const steps = [1, 5, 10, 25, 50, 100, 250, 500, 1000]
+    const minor = steps.find((st) => st * s >= 9) ?? 1000
+    const major = steps.find((st) => st >= minor * 5 && st * s >= 45) ?? 1000
+    return { minor: mk(minor), major: mk(major), minorStep: minor }
+  }, [ui.grid, size.w, size.h, view, half.w, half.h])
+
+  const selB = visible.filter((b) => selSet.has(b.id))
+  const single = selB.length === 1 ? selB[0] : null
+  const selEditable = selB.length > 0 && selB.every(isEditable)
+  const selBox = selB.length && ui.tool === 'select' ? bbox(selB.map((b) => b.points)) : null
+
+  const labels = useMemo(() => {
+    if (view.s < 0.12) return []
+    const out: { id: string; p: Vec; t1: string; t2: string }[] = []
+    const fh = doc.settings.floorHeight
+    for (const b of visible) {
+      const bb = bbox([b.points])
+      if ((bb.maxX - bb.minX) * view.s < 46 || (bb.maxZ - bb.minZ) * view.s < 22) continue
+      const c = cachedCentroid(b.points)
+      const h = ui.heightUnit === 'floors' ? `${fmtStuds(b.height / fh)} ชั้น` : `${fmtStuds(b.height)}`
+      out.push({ id: b.id, p: [view.x + c[0] * view.s, view.y + c[1] * view.s], t1: b.name || '', t2: `↑${h}${b.climbable ? '' : ' · ห้ามปีน'}` })
+    }
+    return out
+  }, [visible, view, ui.heightUnit, doc.settings.floorHeight])
+
+  const cursor = gest.current?.kind === 'pan' ? 'grabbing' : ui.tool === 'select' ? 'default' : 'crosshair'
+  const preview = snapRes?.p
+  const drawPts = ui.tool === 'polygon' && draft.length ? (preview ? [...draft, preview] : draft) : []
+  const nearFirst = ui.tool === 'polygon' && draft.length >= 3 && preview && Math.hypot(S(draft[0])[0] - S(preview)[0], S(draft[0])[1] - S(preview)[1]) <= SNAP_PX
+
+  // แถบมาตราส่วน
+  const scaleBar = useMemo(() => {
+    const cands = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000]
+    let n = cands[0]
+    for (const c of cands) if (c * view.s <= 140) n = c
+    return { n, px: n * view.s }
+  }, [view.s])
+
+  return (
+    <div ref={wrapRef} className="relative flex-1 overflow-hidden bg-neutral-200 select-none">
+      <svg
+        ref={svgRef}
+        className="absolute inset-0 h-full w-full touch-none"
+        style={{ cursor }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => { cancelGesture(); gest.current = null; setBoxSel(null); setRectDraft(null) }}
+        onPointerLeave={() => { if (!gest.current) { setMouse(null); setSnapRes(null) } }}
+        onContextMenu={onContextMenu}
+      >
+        {/* พื้นที่แผนที่ */}
+        <rect x={view.x - half.w * view.s} y={view.y - half.h * view.s} width={doc.size.w * view.s} height={doc.size.h * view.s} fill="#fafaf8" />
+        {grid && (
+          <g pointerEvents="none">
+            <path d={grid.minor} stroke="#000" strokeOpacity={0.06} />
+            <path d={grid.major} stroke="#000" strokeOpacity={0.14} />
+            <path d={`M${view.x} ${view.y - half.h * view.s}V${view.y + half.h * view.s}M${view.x - half.w * view.s} ${view.y}H${view.x + half.w * view.s}`} stroke="#e0402a" strokeOpacity={0.35} />
+          </g>
+        )}
+        <rect x={view.x - half.w * view.s} y={view.y - half.h * view.s} width={doc.size.w * view.s} height={doc.size.h * view.s} fill="none" stroke="#555" strokeWidth={1.2} pointerEvents="none" />
+
+        {/* ตึก (พิกัดโลก) */}
+        <g transform={`translate(${view.x} ${view.y}) scale(${view.s})`} opacity={layer.opacity} style={{ pointerEvents: ui.tool === 'select' && !layer.locked ? 'auto' : 'none' }}>
+          {visible.map((b) => <BuildingShape key={b.id} b={b} selected={selSet.has(b.id)} />)}
+        </g>
+
+        {/* ป้ายชื่อ */}
+        <g pointerEvents="none" fontSize={11} textAnchor="middle" style={{ paintOrder: 'stroke' }} stroke="#fff" strokeWidth={3} strokeLinejoin="round">
+          {labels.map((l) => (
+            <g key={l.id}>
+              {l.t1 && <text x={l.p[0]} y={l.p[1] - 3} fill="#1f2328" fontWeight={600}>{l.t1}</text>}
+              <text x={l.p[0]} y={l.p[1] + (l.t1 ? 10 : 4)} fill="#4b5260">{l.t2}</text>
+            </g>
+          ))}
+        </g>
+
+        {/* ตัวจับแก้ไข */}
+        {ui.tool === 'select' && selBox && selEditable && (() => {
+          const a = S([selBox.minX, selBox.minZ]), c = S([selBox.maxX, selBox.maxZ])
+          const corners: Vec[] = [[a[0], a[1]], [c[0], a[1]], [c[0], c[1]], [a[0], c[1]]]
+          const top: Vec = [(a[0] + c[0]) / 2, a[1]]
+          return (
+            <g>
+              <rect x={a[0] - 4} y={a[1] - 4} width={c[0] - a[0] + 8} height={c[1] - a[1] + 8} fill="none" stroke="#2f80ff" strokeDasharray="4 3" pointerEvents="none" />
+              <line x1={top[0]} y1={top[1] - 4} x2={top[0]} y2={top[1] - 26} stroke="#2f80ff" pointerEvents="none" />
+              <circle data-h="rot" cx={top[0]} cy={top[1] - 30} r={6} fill="#fff" stroke="#2f80ff" strokeWidth={2} style={{ cursor: 'grab' }}><title>หมุน (Shift = ทีละ 15°)</title></circle>
+              {corners.map((p, i) => (
+                <rect key={i} data-h={'s:' + i} x={p[0] - 4 + (i === 0 || i === 3 ? -4 : 4)} y={p[1] - 4 + (i < 2 ? -4 : 4)} width={8} height={8} fill="#2f80ff" style={{ cursor: i % 2 ? 'nesw-resize' : 'nwse-resize' }}><title>ย่อ/ขยาย (Shift = คงสัดส่วน)</title></rect>
+              ))}
+            </g>
+          )
+        })()}
+        {ui.tool === 'select' && single && selEditable && single.points.map((p, i) => {
+          const q = S(p)
+          const on = ui.selVertex?.id === single.id && ui.selVertex.i === i
+          return <rect key={i} data-h={'v:' + i} x={q[0] - 5} y={q[1] - 5} width={10} height={10} fill={on ? '#ff7a1a' : '#fff'} stroke={on ? '#c24f00' : '#2f80ff'} strokeWidth={2} style={{ cursor: 'move' }}><title>ลากเพื่อย้ายจุด · คลิกขวาเพื่อลบ</title></rect>
+        })}
+
+        {/* ภาพร่างรูปหลายเหลี่ยม */}
+        {drawPts.length > 0 && (
+          <g pointerEvents="none">
+            {drawPts.length > 2 && <polygon points={drawPts.map((p) => S(p).join(',')).join(' ')} fill="#ff7a1a" fillOpacity={0.12} stroke="none" />}
+            <polyline points={drawPts.map((p) => S(p).join(',')).join(' ')} fill="none" stroke="#ff7a1a" strokeWidth={2} />
+            {drawPts.length > 2 && <line x1={S(drawPts[drawPts.length - 1])[0]} y1={S(drawPts[drawPts.length - 1])[1]} x2={S(drawPts[0])[0]} y2={S(drawPts[0])[1]} stroke="#ff7a1a" strokeDasharray="4 4" strokeOpacity={0.6} />}
+            {drawPts.slice(1).map((p, i) => {
+              const a = drawPts[i], m = S([(a[0] + p[0]) / 2, (a[1] + p[1]) / 2]), L = dist(a, p)
+              if (L * view.s < 28) return null
+              return <text key={i} x={m[0]} y={m[1] - 6} fontSize={11} textAnchor="middle" fill="#7a3300" stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }}>{fmtStuds(L)}</text>
+            })}
+            {draft.map((p, i) => { const q = S(p); return <circle key={i} cx={q[0]} cy={q[1]} r={i === 0 && nearFirst ? 8 : 4} fill={i === 0 ? '#ff7a1a' : '#fff'} stroke="#ff7a1a" strokeWidth={2} /> })}
+          </g>
+        )}
+        {/* ภาพร่างสี่เหลี่ยม */}
+        {rectDraft && (() => {
+          const a = S(rectDraft.a), b = S(rectDraft.b)
+          const w = Math.abs(rectDraft.b[0] - rectDraft.a[0]), h = Math.abs(rectDraft.b[1] - rectDraft.a[1])
+          return (
+            <g pointerEvents="none">
+              <rect x={Math.min(a[0], b[0])} y={Math.min(a[1], b[1])} width={Math.abs(b[0] - a[0])} height={Math.abs(b[1] - a[1])} fill="#ff7a1a" fillOpacity={0.15} stroke="#ff7a1a" strokeWidth={2} />
+              <text x={(a[0] + b[0]) / 2} y={Math.min(a[1], b[1]) - 6} fontSize={11} textAnchor="middle" fill="#7a3300" stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }}>{fmtStuds(w)} × {fmtStuds(h)} studs</text>
+            </g>
+          )
+        })()}
+
+        {/* เส้นนำ snap */}
+        {snapRes?.guide && (() => {
+          const gd = snapRes.guide
+          const blue = '#14a3ff'
+          if (gd.kind === 'vertex') { const q = S(gd.at); return <circle cx={q[0]} cy={q[1]} r={7} fill="none" stroke={blue} strokeWidth={2} pointerEvents="none" /> }
+          if (gd.kind === 'edge') { const a = S(gd.a), b = S(gd.b), q = S(gd.at); return <g pointerEvents="none"><line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={blue} strokeWidth={3} strokeOpacity={0.7} /><rect x={q[0] - 4} y={q[1] - 4} width={8} height={8} fill="none" stroke={blue} strokeWidth={2} transform={`rotate(45 ${q[0]} ${q[1]})`} /></g> }
+          if (gd.kind === 'align') return <g pointerEvents="none">{gd.lines.map(([a, b], i) => { const p = S(a), q = S(b); return <line key={i} x1={p[0]} y1={p[1]} x2={q[0]} y2={q[1]} stroke={blue} strokeDasharray="5 4" /> })}</g>
+          const f = S(gd.from), t = S(gd.at), dx = t[0] - f[0], dy = t[1] - f[1], L = Math.hypot(dx, dy) || 1
+          return <line x1={f[0] - dx / L * 2000} y1={f[1] - dy / L * 2000} x2={f[0] + dx / L * 2000} y2={f[1] + dy / L * 2000} stroke={blue} strokeDasharray="6 4" strokeOpacity={0.8} pointerEvents="none" />
+        })()}
+        {preview && (ui.tool === 'polygon' || ui.tool === 'rect') && !rectDraft && (() => {
+          const q = S(preview)
+          const last = draft[draft.length - 1]
+          let info = ''
+          if (ui.tool === 'polygon' && last) {
+            const L = dist(last, preview)
+            let ang = Math.round(Math.atan2(preview[1] - last[1], preview[0] - last[0]) * 180 / Math.PI)
+            if (ang < 0) ang += 360
+            info = `${fmtStuds(L)} studs (${fmtM(L)}) · ${ang}°`
+          }
+          return (
+            <g pointerEvents="none">
+              <circle cx={q[0]} cy={q[1]} r={3.5} fill="#ff7a1a" />
+              {info && <text x={q[0] + 12} y={q[1] - 10} fontSize={11.5} fill="#1f2328" stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }}>{info}</text>}
+            </g>
+          )
+        })()}
+        {ui.tool === 'select' && gest.current?.kind === 'rotate' && mouse && (() => { const q = S(mouse); return <text x={q[0] + 14} y={q[1] - 10} fontSize={12} fill="#1f2328" stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }} pointerEvents="none">{Math.round(rotDeg.current)}°</text> })()}
+        {boxSel && (() => { const a = S(boxSel.a), b = S(boxSel.b); return <rect x={Math.min(a[0], b[0])} y={Math.min(a[1], b[1])} width={Math.abs(b[0] - a[0])} height={Math.abs(b[1] - a[1])} fill="#2f80ff" fillOpacity={0.08} stroke="#2f80ff" strokeDasharray="4 3" pointerEvents="none" /> })()}
+      </svg>
+
+      {/* ข้อมูลมุมจอ */}
+      <div className="pointer-events-none absolute bottom-2 left-2 rounded-md border border-neutral-300 bg-white/90 px-2 py-1 text-xs tabular-nums">
+        {mouse ? <>X {fmtStuds(mouse[0])} · Z {fmtStuds(mouse[1])} studs <span className="text-neutral-500">({fmtM(mouse[0])}, {fmtM(mouse[1])})</span></> : 'X — · Z —'}
+        <span className="ml-2 text-neutral-500">ซูม {view.s >= 1 ? view.s.toFixed(1) : view.s.toFixed(2)} px/stud</span>
+      </div>
+      <div className="pointer-events-none absolute right-2 bottom-2 rounded-md border border-neutral-300 bg-white/90 px-2 pt-1 pb-1.5 text-right text-xs">
+        <div>{scaleBar.n} studs ≈ {fmtM(scaleBar.n)}</div>
+        <div className="ml-auto mt-0.5 h-1.5 border-x-2 border-b-2 border-neutral-800" style={{ width: scaleBar.px }} />
+      </div>
+      <Hint tool={ui.tool} drafting={draft.length > 0} />
+    </div>
+  )
+}
+
+function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
+  const t =
+    tool === 'polygon'
+      ? drafting
+        ? 'คลิกเพิ่มจุด · คลิกจุดแรก/ดับเบิลคลิก/Enter ปิดรูป · Shift ล็อกมุม 15° · Alt ปิด snap · Backspace ลบจุดล่าสุด · Esc ยกเลิก'
+        : 'ตึกหลายเหลี่ยม: คลิกวางจุดแรก (snap จุดยอด/ขอบตึกอื่น มีเส้นนำสีฟ้า)'
+      : tool === 'rect'
+        ? 'ลากเป็นกรอบเพื่อสร้างตึก · Shift = จัตุรัส · หมุนได้ด้วยตัวจับวงกลมหลังเลือก'
+        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากกรอบ · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
+  return <div className="pointer-events-none absolute top-2 left-1/2 max-w-[80%] -translate-x-1/2 rounded-md border border-neutral-300 bg-white/90 px-3 py-1 text-center text-xs text-neutral-600">{t}</div>
+}

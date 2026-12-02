@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Noto Sans Thai", "Sarabun", "Leelawadee UI", Tahoma, system-ui, sans-serif;
+  --color-lumina: #ff7a1a;
+  --color-lumina-dark: #e0600a;
+}
+
+html, body, #root { height: 100%; margin: 0; overflow: hidden; }
+body { @apply bg-neutral-100 text-neutral-800 font-sans text-sm antialiased; }
+input[type=number]::-webkit-inner-spin-button { opacity: .5; }
