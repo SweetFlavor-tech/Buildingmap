@@ -86,8 +86,98 @@ export function scalePts(pts: Vec[], anchor: Vec, sx: number, sz: number): Vec[]
   return pts.map(([x, z]) => [anchor[0] + (x - anchor[0]) * sx, anchor[1] + (z - anchor[1]) * sz] as Vec)
 }
 
+/** จุดรอบวงกลม/วงรี (n ด้าน) เรียงตามเข็มนาฬิกา มีจุดตรงแกน X/Z เมื่อ n หาร 4 ลงตัว */
+export function ellipsePts(c: Vec, rx: number, rz: number, n: number): Vec[] {
+  const out: Vec[] = []
+  for (let i = 0; i < n; i++) {
+    const a = (2 * Math.PI * i) / n
+    out.push([c[0] + rx * Math.cos(a), c[1] + rz * Math.sin(a)])
+  }
+  return out
+}
+
 export const fmtStuds = (v: number) => (Math.abs(v) >= 100 ? Math.round(v).toString() : (Math.round(v * 10) / 10).toString())
 export const fmtM = (studs: number) => {
   const m = studs * STUD_M
   return m >= 1000 ? (m / 1000).toFixed(2) + ' กม.' : (m >= 100 ? Math.round(m) : Math.round(m * 10) / 10) + ' ม.'
+}
+
+const SEG_ANGLE = Math.PI / 16 // ~11.25° ต่อช่วง
+
+/** วงกลมที่ผ่าน 3 จุด (null ถ้าเกือบอยู่ในแนวเส้นตรง) */
+export function circleFrom3(a: Vec, b: Vec, c: Vec): { c: Vec; r: number } | null {
+  const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
+  if (Math.abs(d) < 1e-9) return null
+  const a2 = a[0] * a[0] + a[1] * a[1], b2 = b[0] * b[0] + b[1] * b[1], c2 = c[0] * c[0] + c[1] * c[1]
+  const ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d
+  const uz = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d
+  return { c: [ux, uz], r: Math.hypot(a[0] - ux, a[1] - uz) }
+}
+
+/** จุดภายในของส่วนโค้งจาก a ไป b ที่ผ่าน m (ไม่รวม a, b) — คืน [] ถ้าเกือบตรง */
+export function arcThrough(a: Vec, m: Vec, b: Vec): { pts: Vec[]; r: number } {
+  const L = dist(a, b)
+  const cr = circleFrom3(a, m, b)
+  // ความโก่ง (ระยะจาก m ถึงเส้น ab) น้อยมาก = ถือว่าตรง
+  const sag = L ? Math.abs((b[0] - a[0]) * (a[1] - m[1]) - (a[0] - m[0]) * (b[1] - a[1])) / L : 0
+  if (!cr || sag < Math.max(0.5, L * 0.01)) return { pts: [], r: Infinity }
+  const ang = (p: Vec) => Math.atan2(p[1] - cr.c[1], p[0] - cr.c[0])
+  const TAU = Math.PI * 2
+  const norm = (v: number) => ((v % TAU) + TAU) % TAU
+  const ta = ang(a)
+  let sweep = norm(ang(b) - ta)
+  if (norm(ang(m) - ta) > sweep) sweep -= TAU // ไปอีกทางจึงจะผ่าน m
+  const n = Math.max(2, Math.min(48, Math.ceil(Math.abs(sweep) / SEG_ANGLE)))
+  const pts: Vec[] = []
+  for (let k = 1; k < n; k++) {
+    const t = ta + (sweep * k) / n
+    pts.push([cr.c[0] + cr.r * Math.cos(t), cr.c[1] + cr.r * Math.sin(t)])
+  }
+  return { pts, r: cr.r }
+}
+
+/** ทำมุมโค้งที่จุดยอด i ด้วยรัศมี r — คืนรายการจุดใหม่ และรัศมีที่ใช้จริง (ถูกจำกัดตามความยาวขอบ) */
+export function filletVertex(pts: Vec[], i: number, r: number): { pts: Vec[]; r: number } | null {
+  const n = pts.length
+  const p = pts[i], a = pts[(i - 1 + n) % n], b = pts[(i + 1) % n]
+  const la = dist(p, a), lb = dist(p, b)
+  if (la < 1e-6 || lb < 1e-6 || r <= 0) return null
+  const ua: Vec = [(a[0] - p[0]) / la, (a[1] - p[1]) / la]
+  const ub: Vec = [(b[0] - p[0]) / lb, (b[1] - p[1]) / lb]
+  const cos = Math.max(-1, Math.min(1, ua[0] * ub[0] + ua[1] * ub[1]))
+  const theta = Math.acos(cos) // มุมภายในระหว่างสองขอบ
+  if (theta < 1e-3 || Math.PI - theta < 1e-3) return null // เส้นตรงหรือย้อนกลับ
+  let t = r / Math.tan(theta / 2)
+  const tMax = Math.min(la, lb) * 0.5
+  if (t > tMax) { t = tMax; r = t * Math.tan(theta / 2) }
+  const p1: Vec = [p[0] + ua[0] * t, p[1] + ua[1] * t]
+  const p2: Vec = [p[0] + ub[0] * t, p[1] + ub[1] * t]
+  const bis: Vec = [ua[0] + ub[0], ua[1] + ub[1]]
+  const bl = Math.hypot(bis[0], bis[1])
+  const h = r / Math.sin(theta / 2)
+  const c: Vec = [p[0] + (bis[0] / bl) * h, p[1] + (bis[1] / bl) * h]
+  const a1 = Math.atan2(p1[1] - c[1], p1[0] - c[0])
+  let sweep = Math.atan2(p2[1] - c[1], p2[0] - c[0]) - a1
+  while (sweep > Math.PI) sweep -= 2 * Math.PI
+  while (sweep < -Math.PI) sweep += 2 * Math.PI
+  const segs = Math.max(2, Math.ceil(Math.abs(sweep) / SEG_ANGLE))
+  const arc: Vec[] = []
+  for (let k = 0; k <= segs; k++) { const tt = a1 + (sweep * k) / segs; arc.push([c[0] + r * Math.cos(tt), c[1] + r * Math.sin(tt)]) }
+  return { pts: [...pts.slice(0, i), ...arc, ...pts.slice(i + 1)], r }
+}
+
+/** ทำมุมโค้งทุกจุดยอดพร้อมกัน (คำนวณจากรูปเดิม ส่วนโค้งจึงไม่ทับกัน) */
+export function filletAll(pts: Vec[], r: number): Vec[] {
+  const out: Vec[] = []
+  const n = pts.length
+  for (let i = 0; i < n; i++) {
+    // ข้ามมุมที่หักน้อย (เช่น จุดบนส่วนโค้งเดิม) ไม่ให้จุดงอกเพิ่ม
+    const p = pts[i], a = pts[(i - 1 + n) % n], b = pts[(i + 1) % n]
+    const turn = Math.abs(Math.atan2((p[0] - a[0]) * (b[1] - p[1]) - (p[1] - a[1]) * (b[0] - p[0]), (p[0] - a[0]) * (b[0] - p[0]) + (p[1] - a[1]) * (b[1] - p[1])))
+    if (turn < (25 * Math.PI) / 180) { out.push(p); continue }
+    const res = filletVertex(pts, i, r)
+    if (!res) { out.push(pts[i]); continue }
+    out.push(...res.pts.slice(i, i + res.pts.length - pts.length + 1))
+  }
+  return out
 }

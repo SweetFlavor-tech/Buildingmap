@@ -24,7 +24,7 @@ export function duplicateSelection() {
   const s = getState()
   const src = s.doc.buildings.filter((b) => s.ui.selected.includes(b.id) && !b.hidden)
   if (!src.length) return
-  const off = Math.max(s.ui.snap || 0, 10)
+  const off = Math.max(s.ui.snapOn ? s.ui.snap : 0, 10)
   let next = s.doc.nextId
   const copies: Building[] = src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => [p[0] + off, p[1] + off] as Vec) }))
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })

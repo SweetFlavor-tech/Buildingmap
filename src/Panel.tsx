@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { Building, Role } from './types'
-import { commit, getState, setState, setUI, useStore } from './store'
-import { bbox, fmtM, fmtStuds, perimeter, signedArea, STUD_M } from './geometry'
+import { commit, getState, isEditable, mapBuildings, setState, setUI, toast, useStore } from './store'
+import { bbox, ensureCW, filletAll, filletVertex, fmtM, fmtStuds, perimeter, roundV, signedArea, STUD_M } from './geometry'
 import { ROLES } from './constants'
 import { deleteSelection, duplicateSelection, mirrorSelection, patchSelected } from './actions'
 
@@ -129,6 +129,7 @@ export default function Panel() {
             <Field multiline value={common(sel, (b) => b.note) as string} mixed={common(sel, (b) => b.note) === MIXED} onCommit={(v) => patchSelected({ note: v })} />
           </Row>
           {sel.length === 1 && <Geometry b={sel[0]} />}
+          {sel.length === 1 && isEditable(sel[0]) && <Rounding b={sel[0]} vi={ui.selVertex?.id === sel[0].id ? ui.selVertex.i : null} />}
           {sel.length > 1 && (() => {
             const bb = bbox(sel.map((b) => b.points))
             return <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">ขอบเขตกลุ่ม {fmtStuds(bb.maxX - bb.minX)} × {fmtStuds(bb.maxZ - bb.minZ)} studs</div>
@@ -158,6 +159,44 @@ function Geometry({ b }: { b: Building }) {
   )
 }
 
+function Rounding({ b, vi }: { b: Building; vi: number | null }) {
+  const [r, setR] = useState('20')
+  const apply = (all: boolean) => {
+    const rad = parseFloat(r)
+    if (!(rad > 0)) { toast('ใส่รัศมีมากกว่า 0'); return }
+    const doc = getState().doc
+    let pts: Building['points']
+    let used = rad
+    if (all) pts = filletAll(b.points, rad)
+    else {
+      if (vi == null) return
+      const res = filletVertex(b.points, vi, rad)
+      if (!res) { toast('มุมนี้ทำโค้งไม่ได้ (ขอบอยู่แนวเดียวกัน)'); return }
+      pts = res.pts
+      used = res.r
+    }
+    pts = ensureCW(pts.map(roundV))
+    if (pts.length > 400) { toast('จุดเยอะเกินไป ลองลดรัศมีหรือจำนวนมุม'); return }
+    commit(mapBuildings(doc, [b.id], (x) => ({ ...x, points: pts })))
+    setUI({ selVertex: null })
+    toast(all ? `ทำมุมโค้งทุกมุม รัศมี ${fmtStuds(rad)} studs` : `ทำมุมโค้งรัศมี ${fmtStuds(used)} studs${used < rad - 0.01 ? ' (ลดลงให้พอดีกับความยาวขอบ)' : ''}`)
+  }
+  return (
+    <div className="my-2 rounded-md border border-neutral-200 p-2">
+      <div className="mb-1 text-xs font-semibold text-neutral-600">เส้นโค้ง</div>
+      <Row label="รัศมีมุมโค้ง">
+        <input type="number" min={1} step={1} className={inputCls} value={r} onChange={(e) => setR(e.target.value)} />
+        <span className="text-xs">studs</span>
+      </Row>
+      <div className="flex flex-wrap gap-1.5">
+        <Btn onClick={() => apply(false)} title={vi == null ? 'คลิกเลือกจุดยอดบนแคนวาสก่อน' : ''}>{vi == null ? 'มุมที่เลือก (คลิกจุดก่อน)' : `ทำมุม #${vi + 1} ให้โค้ง`}</Btn>
+        <Btn onClick={() => apply(true)}>ทุกมุม</Btn>
+      </div>
+      <p className="mt-1.5 text-[11px] leading-4 text-neutral-500">ดัดขอบ: ลากวงกลมเล็กสีฟ้ากลางขอบ แล้วจะได้ส่วนโค้งผ่านจุดที่ปล่อย</p>
+    </div>
+  )
+}
+
 function NoSelection() {
   const doc = useStore((s) => s.doc)
   const setSettings = (k: keyof typeof doc.settings, v: string) => {
@@ -168,7 +207,7 @@ function NoSelection() {
   return (
     <>
       <H>ผังเมือง</H>
-      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> วาดตึกหลายเหลี่ยม, <b>R</b> ตึกสี่เหลี่ยม, <b>V</b> เลือก</p>
+      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> วาดตึกหลายเหลี่ยม, <b>R</b> ตึกสี่เหลี่ยม, <b>C</b> ตึกวงกลม, <b>V</b> เลือก</p>
       <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">
         ขนาดแผนที่ {doc.size.w} × {doc.size.h} studs (≈ {fmtM(doc.size.w)} × {fmtM(doc.size.h)})<br />
         ตึกทั้งหมด {doc.buildings.length} หลัง

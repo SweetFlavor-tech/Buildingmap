@@ -8,7 +8,9 @@ export interface UI {
   selVertex: { id: string; i: number } | null
   grid: boolean
   snap: SnapStep
+  snapOn: boolean
   heightUnit: 'studs' | 'floors'
+  circleSides: number
   layers: { buildings: LayerState }
   showSettings: boolean
 }
@@ -40,7 +42,9 @@ let state: State = {
     selVertex: null,
     grid: true,
     snap: 5,
+    snapOn: true,
     heightUnit: 'studs',
+    circleSides: 32,
     layers: { buildings: { visible: true, locked: false, opacity: 1 } },
     showSettings: false,
   },
