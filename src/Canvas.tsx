@@ -110,6 +110,83 @@ function alignMove(base: Doc, ids: string[], dx: number, dz: number, tol: number
   return { dx, dz, lines, at: [(x0 + x1) / 2, (z0 + z1) / 2] }
 }
 
+type Line = { p: Vec; d: Vec; from: Vec } // จุดบนเส้น, ทิศ (หน่วย), จุดเริ่มวาดเส้นนำ
+const unit = (v: Vec): Vec => { const L = Math.hypot(v[0], v[1]) || 1; return [v[0] / L, v[1] / L] }
+const lineDist = (q: Vec, l: Line) => Math.abs((q[0] - l.p[0]) * l.d[1] - (q[1] - l.p[1]) * l.d[0])
+const projLine = (q: Vec, l: Line): Vec => { const t = (q[0] - l.p[0]) * l.d[0] + (q[1] - l.p[1]) * l.d[1]; return [l.p[0] + l.d[0] * t, l.p[1] + l.d[1] * t] }
+function interLines(a: Line, b: Line): Vec | null {
+  const den = a.d[0] * b.d[1] - a.d[1] * b.d[0]
+  if (Math.abs(den) < 1e-6) return null
+  const t = ((b.p[0] - a.p[0]) * b.d[1] - (b.p[1] - a.p[1]) * b.d[0]) / den
+  return [a.p[0] + a.d[0] * t, a.p[1] + a.d[1] * t]
+}
+
+/** Shift ค้างตอนลากจุดยอด = snap แบบไม้บรรทัด: วางจุดบน "แนวต่อ" ของขอบตึกอื่น (ให้ขอบอยู่ในแนวเดียวกัน)
+ *  หรือแนวตั้ง/แนวนอนของจุดยอดอื่น · ถ้าใกล้ 2 แนว → วางที่จุดตัด · ไม่ดูดติดจุด/ขอบ */
+function rulerPoint(doc: Doc, raw: Vec, excl: { id: string; i: number }, tol: number): SnapResult {
+  const lines: Line[] = []
+  for (const b of doc.buildings) {
+    if (b.hidden) continue
+    const n = b.points.length
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n
+      const own = b.id === excl.id
+      if (!(own && i === excl.i)) {
+        const v = b.points[i]
+        lines.push({ p: v, d: [0, 1], from: v }, { p: v, d: [1, 0], from: v }) // แนวตั้ง/แนวนอนผ่านจุดยอด
+      }
+      if (own && (i === excl.i || j === excl.i)) continue // ขอบที่ติดกับจุดที่ลาก
+      const a = b.points[i], c = b.points[j]
+      if (Math.hypot(c[0] - a[0], c[1] - a[1]) < 1e-6) continue
+      lines.push({ p: a, d: unit([c[0] - a[0], c[1] - a[1]]), from: Math.hypot(raw[0] - a[0], raw[1] - a[1]) > Math.hypot(raw[0] - c[0], raw[1] - c[1]) ? a : c })
+    }
+  }
+  const near = lines.map((l) => ({ l, d: lineDist(raw, l) })).filter((x) => x.d < tol).sort((a, b) => a.d - b.d)
+  if (!near.length) return { p: raw }
+  const l1 = near[0].l
+  let p = projLine(raw, l1)
+  const used: Line[] = [l1]
+  for (const x of near.slice(1)) {
+    const q = interLines(l1, x.l)
+    if (q && Math.hypot(q[0] - raw[0], q[1] - raw[1]) < tol * 1.5) { p = q; used.push(x.l); break }
+  }
+  const guide: [Vec, Vec][] = used.map((l) => {
+    const t = (p[0] - l.from[0]) * l.d[0] + (p[1] - l.from[1]) * l.d[1], ext = 30 * Math.sign(t || 1)
+    return [l.from, [p[0] + l.d[0] * ext, p[1] + l.d[1] * ext]] as [Vec, Vec]
+  })
+  return { p: roundV(p), guide: { kind: 'align', at: p, lines: guide } }
+}
+
+/** ตอนลากทั้งตึก + Shift: หาขอบที่ขนานกัน (ต่างไม่เกิน 2°) แล้วเลื่อนให้อยู่ในแนวเดียวกัน (เช่นตึกเอียงให้ขอบบนตรงกัน) */
+function collinearMove(base: Doc, ids: string[], dx: number, dz: number, tol: number): { dx: number; dz: number; d: number; line: [Vec, Vec] } | null {
+  const idSet = new Set(ids)
+  const edges = (pts: Vec[], ox = 0, oz = 0) => pts.map((a, i) => { const b = pts[(i + 1) % pts.length]; return [[a[0] + ox, a[1] + oz], [b[0] + ox, b[1] + oz]] as [Vec, Vec] })
+  const mov = base.buildings.filter((b) => idSet.has(b.id)).flatMap((b) => edges(b.points, dx, dz))
+  const oth = base.buildings.filter((b) => !idSet.has(b.id) && !b.hidden).flatMap((b) => edges(b.points))
+  const cos2 = Math.cos((2 * Math.PI) / 180)
+  let best: { dx: number; dz: number; d: number; line: [Vec, Vec] } | null = null
+  for (const [a, b] of mov) {
+    const da = unit([b[0] - a[0], b[1] - a[1]])
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1) continue
+    for (const [c, e] of oth) {
+      const dc = unit([e[0] - c[0], e[1] - c[1]])
+      if (Math.abs(da[0] * dc[0] + da[1] * dc[1]) < cos2) continue
+      const l: Line = { p: c, d: dc, from: c }
+      const m: Vec = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+      const d = lineDist(m, l)
+      if (d >= tol || (best && d >= best.d)) continue
+      const q = projLine(m, l)
+      const ox = q[0] - m[0], oz = q[1] - m[1]
+      // เส้นนำครอบทั้งสองขอบ
+      const pts = [a, b, c, e].map((v) => [v[0] + (v === a || v === b ? ox : 0), v[1] + (v === a || v === b ? oz : 0)] as Vec)
+      const ts = pts.map((v) => (v[0] - c[0]) * dc[0] + (v[1] - c[1]) * dc[1])
+      const t0 = Math.min(...ts) - 10, t1 = Math.max(...ts) + 10
+      best = { dx: dx + ox, dz: dz + oz, d, line: [[c[0] + dc[0] * t0, c[1] + dc[1] * t0], [c[0] + dc[0] * t1, c[1] + dc[1] * t1]] }
+    }
+  }
+  return best
+}
+
 export default function Canvas() {
   const doc = useStore((s) => s.doc)
   const ui = useStore((s) => s.ui)
@@ -475,9 +552,16 @@ export default function Canvas() {
         let dx = w[0] - g.start[0], dz = w[1] - g.start[1]
         if (e.shiftKey && !e.altKey) {
           // กด Shift ค้าง = snap แบบไม้บรรทัด (เรียงแนวกับตึกอื่น ใช้ได้แม้ปิด snap)
-          const m = alignMove(g.base, g.ids, dx, dz, (SNAP_PX * 1.5) / vref.current.s, st.ui.snap || 1)
-          dx = m.dx; dz = m.dz
-          setSnapRes(m.lines.length ? { p: m.at, guide: { kind: 'align', at: m.at, lines: m.lines } } : null)
+          const tolW = (SNAP_PX * 1.5) / vref.current.s
+          const cl = collinearMove(g.base, g.ids, dx, dz, tolW)
+          if (cl && cl.d < tolW * 0.6) {
+            dx = cl.dx; dz = cl.dz
+            setSnapRes({ p: cl.line[0], guide: { kind: 'align', at: cl.line[0], lines: [cl.line] } })
+          } else {
+            const m = alignMove(g.base, g.ids, dx, dz, tolW, st.ui.snap || 1)
+            dx = m.dx; dz = m.dz
+            setSnapRes(m.lines.length ? { p: m.at, guide: { kind: 'align', at: m.at, lines: m.lines } } : null)
+          }
         } else {
           const step = st.ui.snapOn ? st.ui.snap : 0
           if (step && !e.altKey) { dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step }
@@ -487,7 +571,9 @@ export default function Canvas() {
         break
       }
       case 'vertex': {
-        const r = snapPoint(w, { shift: false, alt: e.altKey, excl: { id: g.id, i: g.i } })
+        const r = e.shiftKey && !e.altKey
+          ? rulerPoint(st.doc, w, { id: g.id, i: g.i }, (SNAP_PX * 1.5) / vref.current.s)
+          : snapPoint(w, { shift: false, alt: e.altKey, excl: { id: g.id, i: g.i } })
         g.moved = true
         setSnapRes(r)
         liveDoc(mapBuildings(st.doc, [g.id], (b) => { const pts = [...b.points]; pts[g.i] = r.p; return { ...b, points: pts } }))
