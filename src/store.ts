@@ -15,6 +15,8 @@ export interface UI {
   layers: { buildings: LayerState }
   showSettings: boolean
   showHelp: boolean
+  /** กำลังแก้ไขภายในกลุ่มนี้ (ดับเบิลคลิกเข้า) — เลือกทีละตึกได้ */
+  groupEdit: string | null
 }
 
 export interface State {
@@ -52,6 +54,7 @@ let state: State = {
     layers: { buildings: { visible: true, locked: false, opacity: 1 } },
     showSettings: false,
     showHelp: false,
+    groupEdit: null,
   },
   past: [],
   future: [],
@@ -79,7 +82,27 @@ export function useStore<T>(sel: (s: State) => T): T {
 
 // ---------- UI ----------
 export function setUI(patch: Partial<UI>) {
-  setState((s) => ({ ...s, ui: { ...s.ui, ...patch } }))
+  setState((s) => {
+    const ui = { ...s.ui, ...patch }
+    if (patch.selected) ui.selected = expandGroups(s.doc, s.ui.selected, patch.selected, ui.groupEdit)
+    return { ...s, ui }
+  })
+}
+/** เลือกตึกในกลุ่ม = เลือกทั้งกลุ่ม · เอาออกตึกหนึ่ง = เอาทั้งกลุ่มออก (ยกเว้นกลุ่มที่กำลังแก้ไขข้างใน) */
+function expandGroups(doc: Doc, prev: string[], next: string[], groupEdit: string | null): string[] {
+  const prevSet = new Set(prev), nextSet = new Set(next)
+  const byId = new Map(doc.buildings.map((b) => [b.id, b]))
+  const add = new Set<string>(), rem = new Set<string>()
+  for (const id of next) if (!prevSet.has(id)) { const g = byId.get(id)?.group; if (g && g !== groupEdit) add.add(g) }
+  for (const id of prev) if (!nextSet.has(id)) { const g = byId.get(id)?.group; if (g && g !== groupEdit) rem.add(g) }
+  if (!add.size && !rem.size) return next
+  const out = new Set(next)
+  for (const b of doc.buildings) {
+    if (!b.group) continue
+    if (rem.has(b.group)) out.delete(b.id)
+    else if (add.has(b.group) && !b.hidden) out.add(b.id)
+  }
+  return [...out]
 }
 export function toast(msg: string) {
   setState((s) => ({ ...s, toast: { msg, t: Date.now() } }))
@@ -148,7 +171,7 @@ export function redo() {
 
 /** โหลดเอกสารใหม่ทั้งชุด (ล้างประวัติ) */
 export function loadDoc(doc: Doc) {
-  setState((s) => ({ ...s, doc, past: [], future: [], dirty: false, ui: { ...s.ui, selected: [], selVertex: null } }))
+  setState((s) => ({ ...s, doc, past: [], future: [], dirty: false, ui: { ...s.ui, selected: [], selVertex: null, groupEdit: null } }))
 }
 
 // ---------- ตัวช่วยแก้ตึก ----------

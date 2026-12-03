@@ -7,6 +7,7 @@ import { ROLES } from './constants'
 import { readModels } from './studio/store'
 import { align, arrangeGrid, copySelection, cutSelection, arrayDuplicate, deleteSelection, distribute, duplicateSelection, mirrorSelection, patchSelected, reorder, snapSelectionToGrid } from './actions'
 import type { AlignMode } from './actions'
+import { PATH_OPS, groupSelection, pathfinder, ungroupSelection } from './groups'
 
 const MIXED = Symbol('mixed')
 function common<T>(list: Building[], f: (b: Building) => T): T | typeof MIXED {
@@ -142,6 +143,22 @@ export default function Panel() {
             return <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">ขอบเขตกลุ่ม {fmtStuds(bb.maxX - bb.minX)} × {fmtStuds(bb.maxZ - bb.minZ)} studs</div>
           })()}
           <Arrange count={sel.length} />
+          <div className="my-2 rounded-md border border-neutral-200 p-2">
+            <div className="mb-1 flex items-baseline text-xs font-semibold text-neutral-600">กลุ่ม & รวมตึก<span className="ml-auto font-normal text-neutral-400">{(() => { const g = new Set(sel.filter((b) => b.group).map((b) => b.group)); return g.size ? `อยู่ใน ${g.size} กลุ่ม` : 'ไม่มีกลุ่ม' })()}</span></div>
+            <div className="flex flex-wrap gap-1.5">
+              <Btn onClick={groupSelection} title="Ctrl+G — ตึกในกลุ่มจะถูกเลือก/ย้าย/หมุนไปด้วยกัน">🔗 จัดกลุ่ม</Btn>
+              <Btn onClick={ungroupSelection} title="Ctrl+Shift+G">⛓ เลิกกลุ่ม</Btn>
+            </div>
+            <div className="mt-2 mb-1 text-xs text-neutral-500">Pathfinder (เลือก 2 ชิ้นขึ้นไปที่ทับกัน)</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {PATH_OPS.map((o) => (
+                <button key={o.op} title={o.title} disabled={sel.length < 2} onClick={() => pathfinder(o.op)}
+                  className="flex flex-col items-center rounded-md border border-neutral-300 py-1 text-xs hover:border-lumina hover:bg-orange-50 disabled:opacity-40">
+                  <span className="text-base leading-5">{o.icon}</span>{o.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="mt-2 flex flex-wrap gap-1.5">
             <Btn onClick={() => copySelection()} title="Ctrl+C">คัดลอก</Btn>
             <Btn onClick={cutSelection} title="Ctrl+X">ตัด</Btn>

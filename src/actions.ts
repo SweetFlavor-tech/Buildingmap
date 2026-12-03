@@ -2,6 +2,7 @@ import type { Building, Vec } from './types'
 import { commit, getState, isEditable, mapBuildings, replaceDocSilently, setUI, toast } from './store'
 import { footprintKey, readModels, writeModels } from './studio/store'
 import { bbox, ensureCW, rotatePts, roundV } from './geometry'
+import { remapGroups } from './groups'
 
 const selectedEditable = () => {
   const s = getState()
@@ -27,7 +28,7 @@ export function duplicateSelection() {
   if (!src.length) return
   const off = Math.max(s.ui.snapOn ? s.ui.snap : 0, 10)
   let next = s.doc.nextId
-  const copies: Building[] = src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => [p[0] + off, p[1] + off] as Vec) }))
+  const copies: Building[] = remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => [p[0] + off, p[1] + off] as Vec) })))
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })
   setUI({ selected: copies.map((b) => b.id), selVertex: null, tool: 'select' })
   toast(`ทำสำเนา ${copies.length} ชิ้น`)
@@ -91,7 +92,7 @@ export function paste(at: Vec | null, inPlace = false) {
     } else { dx = dz = Math.max(step, 10) }
   }
   let next = s.doc.nextId
-  const copies: Building[] = src.map((b) => ({ ...b, id: 'b' + next++, locked: false, hidden: false, points: b.points.map((p) => roundV([p[0] + dx, p[1] + dz])) }))
+  const copies: Building[] = remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, hidden: false, points: b.points.map((p) => roundV([p[0] + dx, p[1] + dz])) })))
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })
   setUI({ selected: copies.map((b) => b.id), selVertex: null, tool: 'select' })
   toast(`วาง ${copies.length} ชิ้น`)

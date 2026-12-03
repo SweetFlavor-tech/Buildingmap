@@ -71,6 +71,7 @@ export function fromJSON(data: any): Doc {
       note: String(raw.note ?? ''),
       locked: !!raw.locked,
       ...(typeof raw.modelRot === 'number' ? { modelRot: raw.modelRot } : {}),
+      ...(typeof raw.group === 'string' && raw.group ? { group: raw.group } : {}),
       hidden: !!raw.hidden,
       layer: 'buildings',
     })

@@ -12,6 +12,7 @@ import { footprintChanged, readModels } from './studio/store'
 import { cutByPath, polyArea, simplify } from './clip'
 import { noteModelRotation } from './actions'
 import { BgLayer, BgPanel, bgPointerDown, loadBg, setBg, useBg } from './background'
+import { groupSelection, ungroupSelection } from './groups'
 import { copySelection, cutSelection, deleteSelection, duplicateSelection, heightStep, mirrorSelection, nudge, paste, reorder, rotateSelection, toggleFlag } from './actions'
 
 type Guide =
@@ -74,6 +75,31 @@ const BuildingShape = memo(function BuildingShape({ b, selected }: { b: Building
     </g>
   )
 })
+
+/** หาการเลื่อนที่ทำให้ตึกที่กำลังย้าย "ติด" กับจุดยอด/ขอบของตึกอื่น (จุดยอดชนะขอบ) */
+function magnetMove(base: Doc, ids: string[], dx: number, dz: number, tol: number): { dx: number; dz: number; at: Vec; guide: Guide } | null {
+  const idSet = new Set(ids)
+  const moving = base.buildings.filter((b) => idSet.has(b.id)).map((b) => b.points.map((p) => [p[0] + dx, p[1] + dz] as Vec))
+  const others = base.buildings.filter((b) => !idSet.has(b.id) && !b.hidden).map((b) => b.points)
+  if (!moving.length || !others.length) return null
+  let best: { d: number; ox: number; oz: number; at: Vec; guide: Guide } | null = null
+  const consider = (d: number, ox: number, oz: number, at: Vec, guide: Guide) => { if (d < tol && (!best || d < best.d)) best = { d, ox, oz, at, guide } }
+  // 1) จุดยอดชนจุดยอด
+  for (const poly of moving) for (const p of poly) for (const o of others) for (const q of o) {
+    const d = Math.hypot(q[0] - p[0], q[1] - p[1]); consider(d * 0.5, q[0] - p[0], q[1] - p[1], q, { kind: 'vertex', at: q })
+  }
+  // 2) จุดยอดของเราแตะขอบตึกอื่น / จุดยอดตึกอื่นแตะขอบของเรา
+  for (const poly of moving) for (const p of poly) for (const o of others) for (let i = 0; i < o.length; i++) {
+    const a = o[i], b = o[(i + 1) % o.length], r = closestOnSeg(p, a, b)
+    consider(r.d, r.q[0] - p[0], r.q[1] - p[1], r.q, { kind: 'edge', a, b, at: r.q })
+  }
+  for (const o of others) for (const q of o) for (const poly of moving) for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length], r = closestOnSeg(q, a, b)
+    consider(r.d, q[0] - r.q[0], q[1] - r.q[1], q, { kind: 'edge', a: [a[0] + q[0] - r.q[0], a[1] + q[1] - r.q[1]], b: [b[0] + q[0] - r.q[0], b[1] + q[1] - r.q[1]], at: q })
+  }
+  const b = best as { d: number; ox: number; oz: number; at: Vec; guide: Guide } | null
+  return b ? { dx: dx + b.ox, dz: dz + b.oz, at: b.at, guide: b.guide } : null
+}
 
 export default function Canvas() {
   const doc = useStore((s) => s.doc)
@@ -393,14 +419,21 @@ export default function Canvas() {
       }
     }
     const hit = bid ? st.doc.buildings.find((b) => b.id === bid) : null
+    // กลุ่ม: ดับเบิลคลิก = เข้าไปแก้ทีละตึก · คลิกตึกนอกกลุ่ม = ออก
+    if (hit && dbl && hit.group && st.ui.groupEdit !== hit.group) {
+      setUI({ groupEdit: hit.group, selected: [hit.id], selVertex: null })
+      toast('แก้ไขภายในกลุ่ม — คลิกที่ว่างหรือกด Esc เพื่อออก')
+      return
+    }
+    if (st.ui.groupEdit && (!hit || hit.group !== st.ui.groupEdit)) setUI({ groupEdit: null })
     if (hit && !st.ui.layers.buildings.locked) {
-      let ids = sel
+      let ids = getState().ui.selected
       if (e.shiftKey || e.ctrlKey || e.metaKey) {
-        ids = sel.includes(hit.id) ? sel.filter((x) => x !== hit.id) : [...sel, hit.id]
+        ids = ids.includes(hit.id) ? ids.filter((x) => x !== hit.id) : [...ids, hit.id]
         setUI({ selected: ids, selVertex: null })
         return
       }
-      if (!sel.includes(hit.id)) { ids = [hit.id]; setUI({ selected: ids, selVertex: null }) }
+      if (!ids.includes(hit.id)) { setUI({ selected: [hit.id], selVertex: null }); ids = getState().ui.selected }
       else if (st.ui.selVertex) setUI({ selVertex: null })
       const movable = st.doc.buildings.filter((b) => ids.includes(b.id) && isEditable(b)).map((b) => b.id)
       if (movable.length) {
@@ -431,8 +464,16 @@ export default function Canvas() {
         if (!g.moved && Math.hypot(sp[0] - g.sx, sp[1] - g.sy) < 3) return
         g.moved = true
         let dx = w[0] - g.start[0], dz = w[1] - g.start[1]
-        const step = st.ui.snapOn ? st.ui.snap : 0
-        if (step && !e.altKey) { dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step }
+        if (e.shiftKey && !e.altKey) {
+          // กด Shift ค้าง = ดูดเข้าจุดยอด/ขอบของตึกอื่น (ใช้ได้แม้ปิด snap) ถ้าไม่เจอ → ปัดตามกริด
+          const m = magnetMove(g.base, g.ids, dx, dz, (SNAP_PX * 1.5) / vref.current.s)
+          if (m) { dx = m.dx; dz = m.dz; setSnapRes({ p: m.at, guide: m.guide }) }
+          else { const step = st.ui.snap || 1; dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step; setSnapRes(null) }
+        } else {
+          const step = st.ui.snapOn ? st.ui.snap : 0
+          if (step && !e.altKey) { dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step }
+          setSnapRes(null)
+        }
         liveDoc(mapBuildings(g.base, g.ids, (b) => ({ ...b, points: b.points.map((p) => [p[0] + dx, p[1] + dz] as Vec) })))
         break
       }
@@ -668,6 +709,7 @@ export default function Canvas() {
     if (ctrl && c === 'BracketLeft') { e.preventDefault(); reorder('back'); return }
     if (ctrl && e.shiftKey && c === 'KeyL') { e.preventDefault(); toggleFlag('locked'); return }
     if (ctrl && e.shiftKey && c === 'KeyH') { e.preventDefault(); toggleFlag('hidden'); return }
+    if (ctrl && c === 'KeyG') { e.preventDefault(); if (e.shiftKey) ungroupSelection(); else groupSelection(); return }
     if (ctrl && c === 'KeyD') { e.preventDefault(); duplicateSelection(); return }
     if (ctrl && c === 'KeyA') { e.preventDefault(); setUI({ tool: 'select', selected: visible.filter((b) => !b.locked).map((b) => b.id), selVertex: null }); return }
     if (ctrl) return
@@ -681,6 +723,7 @@ export default function Canvas() {
     if (c === 'Escape') {
       if (drawing || rectRef.current || circleRef.current || gest.current?.kind === 'cut') cancelDraw()
       else if (st.ui.selVertex) setUI({ selVertex: null })
+      else if (st.ui.groupEdit) setUI({ groupEdit: null, selected: [] })
       else if (st.ui.selected.length) setUI({ selected: [] })
       return
     }
@@ -823,6 +866,17 @@ export default function Canvas() {
         {/* ตึก (พิกัดโลก) */}
         <g transform={`translate(${view.x} ${view.y}) scale(${view.s})`} opacity={layer.opacity} style={{ pointerEvents: ui.tool === 'select' && !layer.locked ? 'auto' : 'none' }}>
           {visible.map((b) => <BuildingShape key={b.id} b={b} selected={selSet.has(b.id)} />)}
+        </g>
+
+        {/* กรอบกลุ่ม (เส้นประรอบกลุ่มที่ถูกเลือก) */}
+        <g pointerEvents="none">
+          {[...new Set(doc.buildings.filter((b) => b.group && selSet.has(b.id)).map((b) => b.group!))].map((g) => {
+            const mem = doc.buildings.filter((b) => b.group === g && !b.hidden)
+            if (!mem.length) return null
+            const bb = bbox(mem.map((b) => b.points)), a = S([bb.minX, bb.minZ]), z = S([bb.maxX, bb.maxZ])
+            const editing = ui.groupEdit === g
+            return <rect key={g} x={a[0] - 6} y={a[1] - 6} width={z[0] - a[0] + 12} height={z[1] - a[1] + 12} fill="none" stroke={editing ? '#2f80ed' : '#ff7a1a'} strokeWidth={1.5} strokeDasharray="6 4" rx={4} />
+          })}
         </g>
 
         {/* วัตถุ 3D บนแมพ (แสดงอย่างเดียว — ย้ายได้ที่หน้าแมพ 3D) */}
@@ -999,6 +1053,7 @@ export default function Canvas() {
         <div>{scaleBar.n} studs ≈ {fmtM(scaleBar.n)}</div>
         <div className="ml-auto mt-0.5 h-1.5 border-x-2 border-b-2 border-neutral-800" style={{ width: scaleBar.px }} />
       </div>
+      {ui.groupEdit && <div className="pointer-events-none absolute top-12 left-1/2 -translate-x-1/2 rounded-md border border-blue-400 bg-blue-50 px-3 py-1 text-xs text-blue-700 shadow-sm">✏️ กำลังแก้ไขภายในกลุ่ม · คลิกที่ว่างหรือ Esc เพื่อออก</div>}
       <BgPanel mapW={doc.size.w} mapH={doc.size.h} say={toast} />
       <Hint tool={ui.tool} drafting={draft.length > 0 || pen.length > 0} />
       {ui.tool === 'cut' && (
@@ -1035,6 +1090,6 @@ function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
         ? (drafting ? 'คลิก = มุมแหลม · คลิกค้างแล้วลาก = จุดโค้ง · คลิกจุดแรก/ดับเบิลคลิก/Enter ปิดรูป · Shift ล็อกมุม · Backspace ลบจุดล่าสุด · Esc ยกเลิก' : 'Pen: คลิกวางจุด หรือคลิกค้างแล้วลากเพื่อดึงเส้นโค้ง')
         : tool === 'circle'
         ? 'ลากจากจุดกึ่งกลางออกไป = วงกลม · Shift = วงรี · Alt ปิด snap'
-        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
+        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากตึกแล้วกด Shift ค้าง = ดูดติดตึกอื่น · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
   return <div className="pointer-events-none absolute top-2 left-1/2 max-w-[80%] -translate-x-1/2 rounded-md border border-neutral-300 bg-white/90 px-3 py-1 text-center text-xs text-neutral-600">{t}</div>
 }
