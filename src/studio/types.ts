@@ -1,6 +1,6 @@
 import type { V3 } from './math'
 
-export type Shape = 'Block' | 'Wedge' | 'CornerWedge' | 'Cylinder' | 'Ball' | 'Prism' | 'Pyramid' | 'Cone' | 'HalfCylinder' | 'Arch' | 'Tube'
+export type Shape = 'Block' | 'Wedge' | 'CornerWedge' | 'Cylinder' | 'Ball' | 'Prism' | 'Pyramid' | 'Cone' | 'HalfCylinder' | 'Arch' | 'Tube' | 'Mesh'
 
 export interface Part {
   id: string
@@ -21,6 +21,8 @@ export interface Part {
   profile?: [number, number][]
   /** Tube: ความหนาผนัง (studs) · Arch: ความหนาขา/คานซุ้ม (studs) */
   param?: number
+  /** Mesh: id ของโมเดลที่ import (ในคลัง IndexedDB) */
+  assetId?: string
   locked?: boolean
   hidden?: boolean
 }
@@ -30,7 +32,7 @@ export interface StudioDoc {
   parts: Part[]
   nextId: number
   /** ผูกกับตึกในผัง 2D (ถ้ามี) */
-  link?: { buildingId: string }
+  link?: { buildingId?: string; objectId?: string; footprint?: string }
 }
 
 export const MATERIALS: [string, string, number][] = [
@@ -51,9 +53,10 @@ export const SHAPES: { key: Shape; label: string; icon: string }[] = [
   { key: 'HalfCylinder', label: 'ครึ่งทรงกระบอก (หลังคาโค้ง)', icon: '◓' },
   { key: 'Arch', label: 'ซุ้มโค้ง (ประตูโค้ง)', icon: '∩' },
   { key: 'Tube', label: 'ท่อ / วงแหวน', icon: '◎' },
+  { key: 'Mesh', label: 'โมเดลที่ import', icon: '📦' },
 ]
 export const DEFAULT_SIZE: Record<Shape, [number, number, number]> = {
   Block: [8, 4, 8], Wedge: [8, 4, 8], CornerWedge: [8, 4, 8], Cylinder: [4, 8, 4], Ball: [4, 4, 4], Prism: [8, 4, 8],
-  Pyramid: [8, 8, 8], Cone: [6, 8, 6], HalfCylinder: [8, 4, 12], Arch: [12, 10, 2], Tube: [8, 8, 8],
+  Pyramid: [8, 8, 8], Cone: [6, 8, 6], HalfCylinder: [8, 4, 12], Arch: [12, 10, 2], Tube: [8, 8, 8], Mesh: [4, 4, 4],
 }
 export const DEFAULT_PARAM: Partial<Record<Shape, number>> = { Tube: 1, Arch: 2 }

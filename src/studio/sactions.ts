@@ -1,7 +1,7 @@
 import type { Part, Shape, StudioDoc } from './types'
 import { DEFAULT_SIZE } from './types'
 import type { V3 } from './math'
-import { makePart, mapParts, scommit, sget, stoast, sui } from './store'
+import { footprintKey, makePart, mapParts, scommit, sget, stoast, sui } from './store'
 import type { Building } from '../types'
 import { roleColor } from '../constants'
 import { bbox } from '../geometry'
@@ -94,7 +94,7 @@ export function addStairs(w: number, h: number, n: number, run: number, at: V3) 
 // ================= เชื่อมกับผัง 2D =================
 /** สร้างชิ้นจากตึกในผัง (จุด 0,0,0 = กึ่งกลางกรอบของตึกบนพื้น) */
 export function partsFromBuilding(b: Building, mode: 'solid' | 'floors', floorHeight: number): StudioDoc {
-  let doc: StudioDoc = { name: b.name || b.id, parts: [], nextId: 1, link: { buildingId: b.id } }
+  let doc: StudioDoc = { name: b.name || b.id, parts: [], nextId: 1, link: { buildingId: b.id, footprint: footprintKey(b.points) } }
   const bb = bbox([b.points])
   const cx = (bb.minX + bb.maxX) / 2, cz = (bb.minZ + bb.maxZ) / 2
   const w = Math.max(0.1, bb.maxX - bb.minX), d = Math.max(0.1, bb.maxZ - bb.minZ)

@@ -27,6 +27,7 @@ export function toExportJSON(doc: Doc) {
     })),
   }
   for (const k of EXTRA_KEYS) out[k] = Array.isArray(doc.extras[k]) ? doc.extras[k] : []
+  if (doc.objects.length) out.objects = doc.objects
   out.background = { opacity: doc.backgroundOpacity }
   return out
 }
@@ -69,6 +70,7 @@ export function fromJSON(data: any): Doc {
       climbable: raw.climbable !== false,
       note: String(raw.note ?? ''),
       locked: !!raw.locked,
+      ...(typeof raw.modelRot === 'number' ? { modelRot: raw.modelRot } : {}),
       hidden: !!raw.hidden,
       layer: 'buildings',
     })
@@ -82,6 +84,7 @@ export function fromJSON(data: any): Doc {
   const src = data.extras && typeof data.extras === 'object' ? data.extras : data
   for (const k of EXTRA_KEYS) if (Array.isArray(src[k]) && src[k].length) extras[k] = src[k]
   doc.extras = extras
+  doc.objects = Array.isArray(data.objects) ? data.objects.filter((o: any) => o && Array.isArray(o.parts) && Array.isArray(o.pos)).map((o: any) => ({ id: String(o.id), name: String(o.name ?? 'วัตถุ'), pos: o.pos.map(Number), rot: +o.rot || 0, scale: +o.scale || 1, parts: o.parts, source: o.source })) : []
   return doc
 }
 

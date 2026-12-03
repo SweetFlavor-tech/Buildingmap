@@ -10,19 +10,20 @@ export interface GizmoSpec { center: V3; axes: [V3, V3, V3]; mode: 'move' | 'rot
 export interface Hit { part: Part; t: number; point: V3; nLocal: V3 }
 
 const VS = `#version 300 es
-layout(location=0) in vec3 aPos; layout(location=1) in vec3 aN;
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aN; layout(location=2) in vec3 aC;
 uniform mat4 uVP; uniform mat4 uM; uniform mat3 uNM;
-out vec3 vN;
-void main(){ vN = uNM * aN; gl_Position = uVP * uM * vec4(aPos, 1.0); }`
+out vec3 vN; out vec3 vC;
+void main(){ vN = uNM * aN; vC = aC; gl_Position = uVP * uM * vec4(aPos, 1.0); }`
 const FS = `#version 300 es
 precision highp float;
-in vec3 vN; uniform vec3 uColor; uniform float uAlpha; uniform vec3 uTint; uniform float uTintAmt; uniform float uFlat;
+in vec3 vN; in vec3 vC; uniform vec3 uColor; uniform float uAlpha; uniform vec3 uTint; uniform float uTintAmt; uniform float uFlat;
 out vec4 o;
 void main(){
   vec3 n = normalize(vN); if(!gl_FrontFacing) n = -n;
   vec3 L = normalize(vec3(0.45, 0.85, 0.3));
   float d = max(dot(n, L), 0.0), hemi = 0.5 + 0.5 * n.y;
-  vec3 c = mix(uColor * (0.36 + 0.22 * hemi + 0.55 * d), uColor, uFlat);
+  vec3 base = uColor * vC;
+  vec3 c = mix(base * (0.36 + 0.22 * hemi + 0.55 * d), base, uFlat);
   o = vec4(mix(c, uTint, uTintAmt), uAlpha);
 }`
 const LVS = `#version 300 es
@@ -82,6 +83,8 @@ export class Renderer {
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0)
     const nb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, m.nrm, gl.STATIC_DRAW)
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0)
+    if (m.col) { const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, m.col, gl.STATIC_DRAW); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0) }
+    else gl.disableVertexAttribArray(2)
     const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.idx, gl.STATIC_DRAW)
     const evao = gl.createVertexArray()!
     gl.bindVertexArray(evao)
@@ -171,6 +174,7 @@ export class Renderer {
     gl.uniformMatrix4fv(this.u.uM, false, M); gl.uniformMatrix3fv(this.u.uNM, false, nm)
     gl.uniform3fv(this.u.uColor, color); gl.uniform1f(this.u.uAlpha, alpha)
     gl.uniform3fv(this.u.uTint, tint); gl.uniform1f(this.u.uTintAmt, tintAmt); gl.uniform1f(this.u.uFlat, flat)
+    gl.vertexAttrib3f(2, 1, 1, 1) // สีต่อจุดเริ่มต้น = ขาว (ใช้เมื่อชิ้นไม่มีสีต่อจุด)
     gl.bindVertexArray(g.vao); gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, 0)
   }
   private lines(data: number[], depth: boolean) {

@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react'
 import type { Part, Shape, StudioDoc } from './types'
 import { DEFAULT_PARAM, DEFAULT_SIZE } from './types'
 import type { V3 } from './math'
+import { getState as get2d, replaceDocSilently } from '../store'
 
 export type GizmoMode = 'move' | 'rotate' | 'scale' | 'pull'
 
@@ -81,7 +82,7 @@ export function sload(doc: StudioDoc) {
 }
 
 // ---------- สร้าง/แก้ชิ้น ----------
-const DEF_COLOR: Record<Shape, string> = { Block: '#a3a8b3', Wedge: '#b8a48c', CornerWedge: '#b8a48c', Cylinder: '#8fa9c4', Ball: '#c49a8f', Prism: '#a3a8b3', Pyramid: '#c4b28f', Cone: '#c4b28f', HalfCylinder: '#9fb4a3', Arch: '#b5a9c4', Tube: '#8fa9c4' }
+const DEF_COLOR: Record<Shape, string> = { Block: '#a3a8b3', Wedge: '#b8a48c', CornerWedge: '#b8a48c', Cylinder: '#8fa9c4', Ball: '#c49a8f', Prism: '#a3a8b3', Pyramid: '#c4b28f', Cone: '#c4b28f', HalfCylinder: '#9fb4a3', Arch: '#b5a9c4', Tube: '#8fa9c4', Mesh: '#ffffff' }
 export function makePart(doc: StudioDoc, shape: Shape, pos: V3, size?: V3, extra?: Partial<Part>): { doc: StudioDoc; part: Part } {
   const part: Part = {
     id: 'p' + doc.nextId, name: `${shape}${doc.nextId}`, shape, pos, rot: [0, 0, 0],
@@ -107,7 +108,11 @@ export function saveNow() {
   if (saveT) { clearTimeout(saveT); saveT = null }
   const d = state.doc
   try {
-    if (d.link) { const all = readModels(); all[d.link.buildingId] = d; localStorage.setItem(MODELS_KEY, JSON.stringify(all)) }
+    if (d.link?.objectId) {
+      // วัตถุบนแมพ: เขียนกลับเข้าเอกสารผัง (ไม่เพิ่มประวัติของผัง)
+      const g = get2d().doc
+      if (g.objects.some((o) => o.id === d.link!.objectId)) replaceDocSilently({ ...g, objects: g.objects.map((o) => (o.id === d.link!.objectId ? { ...o, parts: d.parts, name: d.name || o.name } : o)) })
+    } else if (d.link?.buildingId) { const all = readModels(); all[d.link.buildingId] = d; localStorage.setItem(MODELS_KEY, JSON.stringify(all)) }
     else localStorage.setItem(FREE_KEY, JSON.stringify(d))
     sset((s) => ({ ...s, dirty: false }))
     window.dispatchEvent(new Event('nl-models-changed'))
@@ -122,4 +127,16 @@ export function writeModels(m: Record<string, StudioDoc>) {
 export function readFree(): StudioDoc | null {
   try { const d = JSON.parse(localStorage.getItem(FREE_KEY) || 'null'); return d && Array.isArray(d.parts) ? d : null } catch { return null }
 }
+/** ลายนิ้วมือรูปฐานตึก (ใช้ตรวจว่าฐานในผังเปลี่ยนหลังทำโมเดลหรือไม่) */
+export const footprintKey = (pts: [number, number][]) => {
+  // เทียบเฉพาะรูปทรง (ไม่สนตำแหน่ง) — ย้ายตึกแล้วไม่ถือว่าฐานเปลี่ยน
+  let mnx = Infinity, mnz = Infinity, mxx = -Infinity, mxz = -Infinity
+  for (const [x, z] of pts) { mnx = Math.min(mnx, x); mxx = Math.max(mxx, x); mnz = Math.min(mnz, z); mxz = Math.max(mxz, z) }
+  const cx = (mnx + mxx) / 2, cz = (mnz + mxz) / 2
+  return pts.map(([x, z]) => (x - cx).toFixed(1) + ',' + (z - cz).toFixed(1)).join(';')
+}
+/** ฐานเปลี่ยนจากตอนทำโมเดลหรือไม่ (ข้อมูลรุ่นเก่าที่เก็บแบบพิกัดจริง ถือว่าไม่เปลี่ยน) */
+export const footprintChanged = (stored: string | undefined, pts: [number, number][]) => !!stored && !/\.\d\d(,|;|$)/.test(stored) && stored !== footprintKey(pts)
+/** บันทึกเฉพาะเมื่อมีการแก้ (ไม่สร้างโมเดลว่าง ๆ ทิ้งไว้) */
+export function saveIfDirty() { if (state.dirty) saveNow() }
 export const modelHeight = (d: StudioDoc) => d.parts.filter((p) => !p.hidden).reduce((m, p) => Math.max(m, p.pos[1] + p.size[1] / 2), 0)

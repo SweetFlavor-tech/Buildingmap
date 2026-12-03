@@ -4,10 +4,11 @@ import Viewport, { drawActive, modalActive } from './Viewport'
 import type { Part, Shape, StudioDoc } from './types'
 import { DEFAULT_PARAM, MATERIALS, SHAPES } from './types'
 import type { V3 } from './math'
-import { modelHeight, readFree, readModels, saveNow, sget, sload, sredo, sset, stoast, sui, sundo, useS, scommit, mapParts, newDoc } from './store'
+import { footprintChanged, footprintKey, modelHeight, readFree, readModels, saveIfDirty, saveNow, sget, sload, sredo, sset, stoast, sui, sundo, useS, scommit, mapParts, newDoc } from './store'
 import type { GizmoMode } from './store'
 import { addShape, addStairs, copySel, cutSel, deleteSel, dropToGround, duplicateSel, nudgeSel, partsFromBuilding, pasteClip, patchSel, setHidden } from './sactions'
 import { toGLB, toOBJ, toRbxmx, zipStore } from './export'
+import ImportDialog from './ImportDialog'
 import { commit as commit2d, getState as get2d, mapBuildings } from '../store'
 import { downloadText } from '../io'
 
@@ -30,11 +31,13 @@ export default function Studio() {
   const toastV = useS((s) => s.toast)
   const [show, setShow] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+  const [importing, setImporting] = useState(false)
 
   // เปิดจากลิงก์ #/studio?b=<id>
   useEffect(() => {
-    const m = /[?&]b=([^&]+)/.exec(window.location.hash)
+    const m = /[?&]b=([^&]+)/.exec(window.location.hash), mo = /[?&]o=([^&]+)/.exec(window.location.hash)
     if (m) { openBuilding(decodeURIComponent(m[1])); window.history.replaceState(null, '', '#/studio') }
+    else if (mo) { openObject(decodeURIComponent(mo[1])); window.history.replaceState(null, '', '#/studio') }
     else if (!sget().doc.parts.length && !sget().doc.link) { const f = readFree(); if (f) sload(f) }
   }, [])
   useEffect(() => { if (!toastV) return; setShow(true); const t = setTimeout(() => setShow(false), 2300); return () => clearTimeout(t) }, [toastV])
@@ -141,7 +144,7 @@ export default function Studio() {
         <span className="flex-1" />
         <B title="เปิดตึกจากผัง 2D" onClick={() => sui({ dialog: 'open2d' })}>🗺<span className="hidden xl:inline"> จากผัง</span></B>
         <B title="วางโมเดลนี้ลงตึกในผัง" onClick={() => sui({ dialog: 'place' })}>📍<span className="hidden xl:inline"> วางลงผัง</span></B>
-        <ExportMenu onRbxmx={exportRbxmx} onGlb={exportGLB} onObj={exportOBJ} onSave={saveFile} onOpen={() => fileRef.current?.click()} onNew={() => { saveNow(); sload(newDoc()); stoast('เริ่มโปรเจกต์ใหม่ (อิสระ)') }} />
+        <ExportMenu onImport={() => setImporting(true)} onRbxmx={exportRbxmx} onGlb={exportGLB} onObj={exportOBJ} onSave={saveFile} onOpen={() => fileRef.current?.click()} onNew={() => { saveIfDirty(); sload(newDoc()); stoast('เริ่มโปรเจกต์ใหม่ (อิสระ)') }} />
         <input ref={fileRef} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) openFile(f); e.target.value = '' }} />
       </div>
       <div className="flex min-h-0 flex-1">
@@ -150,10 +153,19 @@ export default function Studio() {
           <div className="border-b border-neutral-200 p-3 text-xs">
             <input className="w-full rounded-md border border-neutral-300 px-2 py-1 text-sm font-semibold" value={doc.name} onChange={(e) => sset((s) => ({ ...s, doc: { ...s.doc, name: e.target.value } }))} onBlur={() => scommit({ ...sget().doc })} />
             <div className="mt-1 text-neutral-500">
-              {linked ? <>🔗 ผูกกับตึก <b>{linked.name || linked.id}</b> ในผัง · บันทึกอัตโนมัติ</> : doc.link ? '🔗 ผูกกับตึกที่ไม่มีในผังแล้ว' : 'โปรเจกต์อิสระ · บันทึกอัตโนมัติในเบราว์เซอร์'}
+              {doc.link?.objectId ? <>📦 วัตถุบนแมพ 3D · แก้แล้วบันทึกกลับแมพอัตโนมัติ</> : linked ? <>🔗 ผูกกับตึก <b>{linked.name || linked.id}</b> ในผัง · {readModels()[linked.id] ? '🧊 บันทึกเป็นโมเดลแล้ว' : 'ยังไม่ได้แก้ (จะบันทึกเมื่อเริ่มแก้)'}</> : doc.link ? '🔗 ผูกกับตึกที่ไม่มีในผังแล้ว' : 'โปรเจกต์อิสระ · บันทึกอัตโนมัติในเบราว์เซอร์'}
               {' · '}{doc.parts.length} ชิ้น · สูง {Math.round(modelHeight(doc) * 10) / 10} studs
             </div>
           </div>
+          {linked && footprintChanged(doc.link?.footprint, linked.points) && (
+            <div className="border-b border-amber-300 bg-amber-50 p-3 text-xs leading-5">
+              <b>⚠ รูปฐานของตึกในผังถูกแก้หลังทำโมเดล</b> (เส้นส้มบนพื้น = ฐานปัจจุบัน)
+              <div className="mt-1.5 flex gap-1.5">
+                <button className="rounded border border-amber-400 bg-white px-2 py-0.5" onClick={() => { scommit({ ...sget().doc, link: { ...sget().doc.link!, footprint: footprintKey(linked.points) } }); stoast('รับทราบแล้ว') }}>รับทราบ (เก็บโมเดลเดิม)</button>
+                <button className="rounded border border-amber-400 bg-white px-2 py-0.5" onClick={() => { if (!confirm('สร้างโมเดลใหม่จากรูปฐานปัจจุบัน? (ของเดิมจะถูกแทนที่ — Ctrl+Z ย้อนได้)')) return; scommit({ ...partsFromBuilding(linked, 'solid', get2d().doc.settings.floorHeight) }); stoast('สร้างใหม่จากผังแล้ว') }}>สร้างใหม่จากผัง</button>
+              </div>
+            </div>
+          )}
           <Outliner />
           <Props />
         </aside>
@@ -164,24 +176,47 @@ export default function Studio() {
       {ui.dialog === 'stairs' && <Stairs />}
       {ui.dialog === 'help' && <Help />}
       {ui.dialog === 'add' && <AddMenu />}
+      {importing && <ImportDialog actions={[{ key: 'add', label: 'เพิ่มเข้าโปรเจกต์นี้', primary: true }]} onClose={() => setImporting(false)}
+        onDone={({ parts, name }) => { setImporting(false); addImported(parts, name) }} />}
     </div>
   )
+}
+
+function addImported(parts: Part[], name: string) {
+  const s = sget()
+  let n = s.doc.nextId
+  const t = targetPoint()
+  const copies = parts.map((p) => ({ ...p, id: 'p' + n++, name: p.name || name, pos: [p.pos[0] + t[0], p.pos[1], p.pos[2] + t[2]] as V3 }))
+  scommit({ ...s.doc, nextId: n, parts: [...s.doc.parts, ...copies] })
+  sui({ selected: copies.map((p) => p.id) })
+  stoast(`นำเข้า ${name} แล้ว (${copies.length} ชิ้น)`)
+  setTimeout(() => window.dispatchEvent(new Event('nls-focus')), 50)
 }
 
 /** จุดบนพื้นที่กล้องมองอยู่ (ใช้วางชิ้นใหม่) */
 function targetPoint(): V3 { const t = (window as unknown as { __nlsTarget?: V3 }).__nlsTarget; return t ? [t[0], 0, t[2]] : [0, 0, 0] }
 
-export function openBuilding(id: string) {
-  const b = get2d().doc.buildings.find((x) => x.id === id)
-  if (!b) { stoast('ไม่พบตึกนี้ในผัง'); return }
-  saveNow()
-  const m = readModels()[id]
-  if (m) { sload(m); stoast(`เปิดโมเดลของ ${b.name || b.id}`) }
-  else { sload(partsFromBuilding(b, 'solid', get2d().doc.settings.floorHeight)); stoast(`สร้างจากผัง: ${b.name || b.id} (สูง ${b.height} studs)`) ; saveNow() }
+export function openObject(id: string) {
+  const o = get2d().doc.objects.find((x) => x.id === id)
+  if (!o) { stoast('ไม่พบวัตถุนี้บนแมพ'); return }
+  saveIfDirty()
+  const maxN = o.parts.reduce((m, p) => Math.max(m, parseInt(p.id.replace(/\D/g, '')) || 0), 0)
+  sload({ name: o.name, parts: o.parts.map((p) => ({ ...p })), nextId: maxN + 1, link: { objectId: id } })
+  stoast(`เปิดวัตถุ "${o.name}" จากแมพ 3D — แก้แล้วบันทึกกลับอัตโนมัติ`)
   setTimeout(() => window.dispatchEvent(new CustomEvent('nls-focus', { detail: true })), 50)
 }
 
-function ExportMenu(p: { onRbxmx: () => void; onGlb: () => void; onObj: () => void; onSave: () => void; onOpen: () => void; onNew: () => void }) {
+export function openBuilding(id: string) {
+  const b = get2d().doc.buildings.find((x) => x.id === id)
+  if (!b) { stoast('ไม่พบตึกนี้ในผัง'); return }
+  saveIfDirty()
+  const m = readModels()[id]
+  if (m) { sload(m); stoast(`เปิดโมเดลของ ${b.name || b.id}`) }
+  else { sload(partsFromBuilding(b, 'solid', get2d().doc.settings.floorHeight)); stoast(`สร้างจากผัง: ${b.name || b.id} (สูง ${b.height} studs) — จะบันทึกเป็นโมเดลเมื่อเริ่มแก้`) }
+  setTimeout(() => window.dispatchEvent(new CustomEvent('nls-focus', { detail: true })), 50)
+}
+
+function ExportMenu(p: { onImport: () => void; onRbxmx: () => void; onGlb: () => void; onObj: () => void; onSave: () => void; onOpen: () => void; onNew: () => void }) {
   const [open, setOpen] = useState(false)
   const item = 'block w-full px-3 py-1.5 text-left text-sm hover:bg-orange-50'
   const run = (f: () => void) => () => { setOpen(false); f() }
@@ -190,7 +225,9 @@ function ExportMenu(p: { onRbxmx: () => void; onGlb: () => void; onObj: () => vo
       <button onClick={() => setOpen(!open)} className="flex h-8 items-center rounded-md bg-lumina px-3 text-sm font-semibold whitespace-nowrap text-white hover:bg-lumina-dark">⬇ ไฟล์ / ส่งออก ▾</button>
       {open && (
         <div className="absolute right-0 z-30 mt-1 w-64 overflow-hidden rounded-lg border border-neutral-200 bg-white py-1 shadow-lg" onMouseLeave={() => setOpen(false)}>
-          <div className="px-3 pt-1 pb-0.5 text-[11px] text-neutral-400">ส่งออก</div>
+          <div className="px-3 pt-1 pb-0.5 text-[11px] text-neutral-400">นำเข้า</div>
+          <button className={item} onClick={run(p.onImport)}>⬆ Import โมเดล (.glb .obj .fbx .rbxmx)…</button>
+          <div className="px-3 pt-2 pb-0.5 text-[11px] text-neutral-400">ส่งออก</div>
           <button className={item} onClick={run(p.onRbxmx)}>🟧 Roblox Model (.rbxmx)</button>
           <button className={item} onClick={run(p.onGlb)}>🧊 glTF Binary (.glb)</button>
           <button className={item} onClick={run(p.onObj)}>📦 OBJ + MTL (.zip)</button>
@@ -271,7 +308,7 @@ function Props() {
         <>
           <input className="mb-1 w-full rounded-md border border-neutral-300 px-2 py-1 text-sm" value={one.name} onChange={(e) => sset((s) => ({ ...s, doc: mapParts(s.doc, [one.id], (p) => ({ ...p, name: e.target.value })) }))} onBlur={() => scommit({ ...sget().doc })} />
           <select className="mb-1 w-full rounded-md border border-neutral-300 px-2 py-1 text-sm" value={one.shape} onChange={(e) => upd((p) => ({ ...p, shape: e.target.value as Shape, param: p.param ?? DEFAULT_PARAM[e.target.value as Shape], profile: e.target.value === 'Prism' ? p.profile ?? [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]] : p.profile }))}>
-            {SHAPES.map((s) => <option key={s.key} value={s.key}>{s.icon} {s.label}</option>)}
+            {SHAPES.filter((s) => s.key !== 'Mesh' || one.shape === 'Mesh').map((s) => <option key={s.key} value={s.key} disabled={s.key === 'Mesh'}>{s.icon} {s.label}</option>)}
           </select>
         </>
       )}
@@ -357,10 +394,10 @@ function Open2D() {
     const exist = readModels()[id]
     sui({ dialog: null })
     if (exist && confirm(`ตึกนี้มีโมเดล 3D อยู่แล้ว — กด OK เพื่อเปิดโมเดลเดิม, Cancel เพื่อสร้างใหม่จากผัง (ทับของเดิม)`)) { openBuilding(id); return }
-    saveNow()
+    saveIfDirty()
     sload(partsFromBuilding(b, mode, get2d().doc.settings.floorHeight))
-    saveNow()
-    stoast(`สร้างจากผัง: ${b.name || b.id}`)
+    if (exist) saveNow() // แทนที่ของเดิม
+    stoast(`สร้างจากผัง: ${b.name || b.id} — จะบันทึกเป็นโมเดลเมื่อเริ่มแก้`)
     setTimeout(() => window.dispatchEvent(new CustomEvent('nls-focus', { detail: true })), 50)
   }
   return (
@@ -381,7 +418,8 @@ function Place() {
   const pick = (id: string) => {
     const models = readModels()
     if (models[id] && doc.link?.buildingId !== id && !confirm('ตึกนี้มีโมเดลอยู่แล้ว จะแทนที่ไหม?')) return
-    const linkedDoc: StudioDoc = { ...doc, link: { buildingId: id } }
+    const bb = get2d().doc.buildings.find((x) => x.id === id)
+    const linkedDoc: StudioDoc = { ...doc, link: { buildingId: id, footprint: bb ? footprintKey(bb.points) : undefined } }
     sset((s) => ({ ...s, doc: linkedDoc }))
     saveNow()
     if (syncH) {
@@ -424,7 +462,7 @@ function AddMenu() {
     <Modal title="เพิ่มรูปทรง (Shift+A)">
       <p className="mb-2 text-xs text-neutral-500">ชิ้นใหม่จะวางที่กลางจอบนพื้น · ลิ่มมุม/พีระมิดส่งออกเป็น CornerWedge ของ Roblox · กรวยส่งออกเป็นทรงกระบอกซ้อนเป็นชั้น · ครึ่งทรงกระบอก/ซุ้ม/ท่อ ส่งออกเป็น WedgePart ต่อกัน</p>
       <div className="grid grid-cols-2 gap-2">
-        {SHAPES.map((s) => <button key={s.key} className="rounded-md border border-neutral-300 px-3 py-2 text-left text-sm hover:border-lumina hover:bg-orange-50" onClick={() => { addShape(s.key, targetPoint()); sui({ dialog: null }) }}>{s.icon} {s.label}</button>)}
+        {SHAPES.filter((s) => s.key !== 'Mesh').map((s) => <button key={s.key} className="rounded-md border border-neutral-300 px-3 py-2 text-left text-sm hover:border-lumina hover:bg-orange-50" onClick={() => { addShape(s.key, targetPoint()); sui({ dialog: null }) }}>{s.icon} {s.label}</button>)}
         <button className="rounded-md border border-neutral-300 px-3 py-2 text-left text-sm hover:border-lumina hover:bg-orange-50" onClick={() => sui({ dialog: 'stairs' })}>▤ บันได…</button>
       </div>
     </Modal>
@@ -434,7 +472,7 @@ function AddMenu() {
 const HELP: [string, [string, string][]][] = [
   ['มุมมอง', [['คลิกขวาลาก / Alt+ลาก', 'หมุนมุมมอง'], ['คลิกกลางลาก / Space+ลาก', 'เลื่อน'], ['ล้อเมาส์', 'ซูมเข้าหาจุดที่ชี้'], ['Numpad 7 / 1 / 3 / 9', 'มองจากบน / หน้า / ขวา / หลัง'], ['Numpad 5', 'สลับมุมมองไม่มีระยะลึก'], ['F / Numpad .', 'โฟกัสชิ้นที่เลือก'], ['Home', 'ดูทั้งหมด']]],
   ['แบบ Blender', [['G', 'ย้ายตามเมาส์ (แล้วกด X/Y/Z ล็อกแกน)'], ['R', 'หมุน (ค่าเริ่ม = แกน Y, กด X/Y/Z เปลี่ยน)'], ['S', 'ย่อ/ขยาย (X/Y/Z = เฉพาะแกน)'], ['คลิก / Enter', 'ยืนยัน'], ['คลิกขวา / Esc', 'ยกเลิก'], ['Shift+D', 'ทำสำเนาแล้วย้ายทันที'], ['Shift+A', 'เมนูเพิ่มชิ้น'], ['H / Alt+H', 'ซ่อน / แสดงทั้งหมด']]],
-  ['วาดแล้วดึง', [['5 / 6 / 7', 'วาดสี่เหลี่ยม / วงกลม / หลายเหลี่ยม บนพื้นหรือบนหลังคา'], ['คลิก → ขยับเมาส์ขึ้น', 'ดึงให้สูง แล้วคลิกเพื่อสร้าง'], ['พิมพ์ตัวเลข + Enter', 'กำหนดความสูงตรง ๆ'], ['Esc / คลิกขวา', 'ยกเลิก (Esc อีกครั้ง = ออกจากเครื่องมือ)']]],
+  ['วาดแล้วดึง', [['5 / 6 / 7', 'วาดสี่เหลี่ยม / วงกลม / หลายเหลี่ยม บนพื้นหรือบนหลังคา'], ['5 บนหน้าบล็อก', 'วาดบนผนัง/หลังคาบล็อก: ดึงออก = ต่อเติม · ดันเข้า = เจาะรู/ช่องเว้า'], ['คลิก → ขยับเมาส์ขึ้น', 'ดึงให้สูง แล้วคลิกเพื่อสร้าง'], ['พิมพ์ตัวเลข + Enter', 'กำหนดความสูงตรง ๆ'], ['Esc / คลิกขวา', 'ยกเลิก (Esc อีกครั้ง = ออกจากเครื่องมือ)']]],
   ['ตัวจับ', [['1 / 2 / 3 / 4', 'ย้าย / หมุน / ย่อขยาย / ดึงหน้า'], ['T', 'แกนโลก ↔ แกนของชิ้น'], ['Shift (ค้าง)', 'ปิด snap ชั่วคราว'], ['ลูกศร / PageUp·Down', 'ขยับ X·Z / Y ตามระยะ snap (Shift ×10)']]],
   ['แก้ไขและไฟล์', [['Ctrl+C / X / V', 'คัดลอก / ตัด / วาง'], ['Ctrl+D', 'ทำสำเนา'], ['Ctrl+A', 'เลือกทั้งหมด'], ['Delete', 'ลบ'], ['Ctrl+Z / Ctrl+Y', 'ย้อน / ทำซ้ำ'], ['Ctrl+S', 'บันทึกทันที'], ['?', 'หน้านี้']]],
 ]

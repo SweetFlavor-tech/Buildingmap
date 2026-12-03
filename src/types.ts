@@ -17,6 +17,21 @@ export interface Building {
   locked: boolean
   hidden: boolean
   layer: 'buildings'
+  /** การหมุนสะสมของโมเดล 3D ที่ผูกไว้ (องศา แบบ Roblox รอบแกน Y) */
+  modelRot?: number
+}
+
+/** วัตถุ 3D ที่วางบนแมพ (เช่นโมเดลที่ import) */
+export interface WorldObj {
+  id: string
+  name: string
+  pos: [number, number, number]
+  /** หมุนรอบแกน Y (องศา แบบ Roblox) */
+  rot: number
+  scale: number
+  /** ชิ้นส่วนในพิกัดของวัตถุ (ฐานอยู่ที่ y = 0) */
+  parts: import('./studio/types').Part[]
+  source?: string
 }
 
 export interface Settings {
@@ -31,11 +46,12 @@ export interface Doc {
   buildings: Building[]
   nextId: number
   backgroundOpacity: number
+  objects: WorldObj[]
   /** ข้อมูลส่วนอื่นจากไฟล์ที่นำเข้า (ถนน น้ำ ฯลฯ) เก็บไว้ส่งออกต่อ ไม่ให้หาย */
   extras: Record<string, unknown>
 }
 
-export type Tool = 'select' | 'polygon' | 'rect' | 'circle' | 'pen'
+export type Tool = 'select' | 'polygon' | 'rect' | 'circle' | 'pen' | 'cut'
 
 export interface LayerState {
   visible: boolean

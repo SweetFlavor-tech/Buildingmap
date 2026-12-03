@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import Canvas from './Canvas'
 import Studio from './studio/Studio'
-import { readModels, saveNow as saveStudio } from './studio/store'
-import { buildingCenter, partsFromBuilding } from './studio/sactions'
+import World from './world/World'
+import { loadAssets } from './studio/assets'
+import { readModels, saveIfDirty as saveStudio } from './studio/store'
+import { buildingParts, objectParts } from './world/util'
 import { toRbxmx } from './studio/export'
 import Panel from './Panel'
 import { commit, getState, loadDoc, redo, setState, setUI, undo, useStore } from './store'
@@ -18,6 +20,7 @@ const TOOLS: { key: Tool; label: string; icon: string; kbd: string }[] = [
   { key: 'rect', label: 'สี่เหลี่ยม', icon: '▭', kbd: 'R' },
   { key: 'circle', label: 'วงกลม', icon: '○', kbd: 'C' },
   { key: 'pen', label: 'Pen', icon: '✒', kbd: 'B' },
+  { key: 'cut', label: 'ตัดช่องทาง', icon: '✂', kbd: 'S' },
 ]
 
 function TB({ children, onClick, on, title, disabled }: { children: ReactNode; onClick: () => void; on?: boolean; title?: string; disabled?: boolean }) {
@@ -29,24 +32,28 @@ function TB({ children, onClick, on, title, disabled }: { children: ReactNode; o
   )
 }
 
-function TopNav({ route }: { route: 'map' | 'studio' }) {
-  const tab = (r: 'map' | 'studio', label: string) => (
-    <a href={r === 'map' ? '#/' : '#/studio'} onClick={() => { if (route === 'studio' && r === 'map') saveStudio() }}
+type Route = 'map' | 'studio' | 'world'
+const routeOf = (h: string): Route => (h.startsWith('#/studio') ? 'studio' : h.startsWith('#/world') ? 'world' : 'map')
+function TopNav({ route }: { route: Route }) {
+  const tab = (r: Route, label: string) => (
+    <a href={r === 'map' ? '#/' : '#/' + r} onClick={() => { if (route === 'studio') saveStudio() }}
       className={`flex h-full items-center border-b-2 px-3 text-sm ${route === r ? 'border-lumina font-semibold text-neutral-900' : 'border-transparent text-neutral-500 hover:text-neutral-800'}`}>{label}</a>
   )
   return (
     <nav className="flex h-9 shrink-0 items-stretch gap-1 border-b border-neutral-300 bg-neutral-50 px-3">
       <div className="mr-3 flex items-center gap-1.5 text-sm font-bold tracking-wide whitespace-nowrap"><span className="inline-block h-3.5 w-3.5 rotate-45 bg-lumina" />NEO LUMINA</div>
       {tab('map', '🗺 ผังเมือง')}
+      {tab('world', '🌆 แมพ 3D')}
       {tab('studio', '🧊 ออกแบบตึก 3D')}
     </nav>
   )
 }
 
 export default function App() {
-  const [route, setRoute] = useState<'map' | 'studio'>(() => (window.location.hash.startsWith('#/studio') ? 'studio' : 'map'))
+  const [route, setRoute] = useState<Route>(() => routeOf(window.location.hash))
+  useEffect(() => { loadAssets() }, [])
   useEffect(() => {
-    const on = () => setRoute(window.location.hash.startsWith('#/studio') ? 'studio' : 'map')
+    const on = () => setRoute(routeOf(window.location.hash))
     window.addEventListener('hashchange', on)
     return () => window.removeEventListener('hashchange', on)
   }, [])
@@ -58,7 +65,7 @@ export default function App() {
   const toastV = useStore((s) => s.toast)
   const [pending, setPending] = useState<Draft | null>(() => {
     const d = readDraft()
-    return d && d.doc.buildings.length ? d : null
+    return d && (d.doc.buildings.length || d.doc.objects.length) ? d : null
   })
   const pendingRef = useRef(pending)
   pendingRef.current = pending
@@ -131,21 +138,32 @@ export default function App() {
   const exportCity = () => {
     const d = getState().doc
     const models = readModels()
-    const list = d.buildings.filter((b) => !b.hidden).map((b) => {
-      const m = models[b.id]
-      const parts = m ? m.parts : partsFromBuilding(b, 'solid', d.settings.floorHeight).parts
-      return { name: (b.name || b.id) + (m ? '' : ' (blockout)'), parts, offset: buildingCenter(b) }
-    })
+    const vis = d.buildings.filter((b) => !b.hidden)
+    const list = vis.map((b) => ({ name: (b.name || b.id) + (models[b.id] ? '' : ' (blockout)'), parts: buildingParts(b, models, d.settings.floorHeight) }))
+    for (const o of d.objects) list.push({ name: o.name, parts: objectParts(o) })
     if (!list.length) { say('ผังยังไม่มีตึก'); return }
     downloadText(toRbxmx(list, 'NEO LUMINA City'), `neolumina-city-${new Date().toISOString().slice(0, 10)}.rbxmx`, 'application/xml')
-    const nm = list.filter((_, i) => models[d.buildings.filter((b) => !b.hidden)[i].id]).length
-    say(`ส่งออกทั้งเมือง ${list.length} ตึก (ใช้โมเดล 3D ${nm} ตึก) — ลากไฟล์ใส่ Roblox Studio ได้เลย`)
+    const nm = vis.filter((b) => models[b.id]).length
+    say(`ส่งออกทั้งเมือง ${vis.length} ตึก (ใช้โมเดล 3D ${nm} ตึก)${d.objects.length ? ` + วัตถุ ${d.objects.length} ชิ้น` : ''} — ลากไฟล์ใส่ Roblox Studio ได้เลย`)
   }
 
-  if (route === 'studio') return (
+  const pendingBanner = (
+    <>
+      {pending && (
+        <div className="flex items-center gap-3 border-b border-amber-300 bg-amber-50 px-4 py-2 text-sm">
+          <span>พบงานที่ค้างไว้ ({pending.doc.buildings.length} ตึก{pending.doc.objects.length ? ` · วัตถุ 3D ${pending.doc.objects.length} ชิ้น` : ''} · บันทึกเมื่อ {new Date(pending.savedAt).toLocaleString('th-TH')}) — กู้คืนไหม?</span>
+          <button onClick={restore} className="rounded-md bg-lumina px-3 py-1 font-semibold text-white">กู้คืนงาน</button>
+          <button onClick={discard} className="rounded-md border border-neutral-300 bg-white px-3 py-1">ทิ้ง เริ่มใหม่</button>
+        </div>
+      )}
+    </>
+  )
+
+  if (route === 'studio' || route === 'world') return (
     <div className="flex h-full flex-col">
       <TopNav route={route} />
-      <Studio />
+      {pendingBanner}
+      {route === 'studio' ? <Studio /> : <World />}
     </div>
   )
 
@@ -154,8 +172,8 @@ export default function App() {
       <TopNav route={route} />
       <header className="flex h-12 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-neutral-300 bg-white px-3">
         {TOOLS.map((t) => (
-          <TB key={t.key} on={ui.tool === t.key} title={`${t.key === 'select' || t.key === 'pen' ? t.label : 'ตึก' + t.label} (${t.kbd})`} onClick={() => setUI({ tool: t.key })}>
-            <span className="text-base leading-none">{t.icon}</span><span className="hidden xl:inline">{t.label}</span><kbd className="ml-0.5 text-[10px] text-neutral-400">{t.kbd}</kbd>
+          <TB key={t.key} on={ui.tool === t.key} title={`${t.key === 'select' || t.key === 'pen' || t.key === 'cut' ? t.label : 'ตึก' + t.label} (${t.kbd})`} onClick={() => setUI({ tool: t.key })}>
+            <span className="text-base leading-none">{t.icon}</span><span className="hidden 2xl:inline">{t.label}</span><kbd className="ml-0.5 text-[10px] text-neutral-400">{t.kbd}</kbd>
           </TB>
         ))}
         <span className="mx-0.5 h-6 w-px shrink-0 bg-neutral-300" />
@@ -185,13 +203,7 @@ export default function App() {
         <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = '' }} />
       </header>
 
-      {pending && (
-        <div className="flex items-center gap-3 border-b border-amber-300 bg-amber-50 px-4 py-2 text-sm">
-          <span>พบงานที่ค้างไว้ ({pending.doc.buildings.length} ตึก · บันทึกเมื่อ {new Date(pending.savedAt).toLocaleString('th-TH')}) — กู้คืนไหม?</span>
-          <button onClick={restore} className="rounded-md bg-lumina px-3 py-1 font-semibold text-white">กู้คืนงาน</button>
-          <button onClick={discard} className="rounded-md border border-neutral-300 bg-white px-3 py-1">ทิ้ง เริ่มใหม่</button>
-        </div>
-      )}
+      {pendingBanner}
 
       <div className="flex min-h-0 flex-1">
         <Canvas />
@@ -235,7 +247,7 @@ function SettingsModal() {
 }
 
 const KEYS: [string, [string, string][]][] = [
-  ['เครื่องมือ', [['V', 'เลือก'], ['P', 'ตึกหลายเหลี่ยม'], ['R', 'ตึกสี่เหลี่ยม'], ['C', 'ตึกวงกลม (Shift = วงรี)'], ['B', 'Pen — คลิก = มุม, คลิกค้างลาก = โค้ง'], ['N', 'เปิด/ปิด snap ทั้งหมด'], ['Alt (ค้าง)', 'ปิด snap ชั่วคราว'], ['Shift (ค้าง)', 'ล็อกมุมทีละ 15°']]],
+  ['เครื่องมือ', [['V', 'เลือก'], ['P', 'ตึกหลายเหลี่ยม'], ['R', 'ตึกสี่เหลี่ยม'], ['C', 'ตึกวงกลม (Shift = วงรี)'], ['B', 'Pen — คลิก = มุม, คลิกค้างลาก = โค้ง'], ['S', 'ตัดช่องทาง — เลือกตึกก่อน แล้วลากเส้นผ่าน (Shift = เส้นตรง)'], ['N', 'เปิด/ปิด snap ทั้งหมด'], ['Alt (ค้าง)', 'ปิด snap ชั่วคราว'], ['Shift (ค้าง)', 'ล็อกมุมทีละ 15°']]],
   ['แก้ไข', [['Ctrl+C / X / V', 'คัดลอก / ตัด / วาง (วางที่ตำแหน่งเมาส์)'], ['Ctrl+Shift+V', 'วางที่ตำแหน่งเดิม'], ['Ctrl+D', 'ทำสำเนา'], ['Ctrl+A', 'เลือกทั้งหมด'], ['Delete', 'ลบ (หรือลบจุดยอดที่เลือก)'], ['Ctrl+Z', 'ย้อนกลับ (ระหว่างวาด = ลบจุดล่าสุด)'], ['Ctrl+Y / Ctrl+Shift+Z', 'ทำซ้ำ'], ['Esc', 'ยกเลิกการวาด / ยกเลิกการเลือก']]],
   ['จัดการชิ้นที่เลือก', [['ลูกศร', 'ขยับตามระยะ snap (Shift = ×10)'], ['[ / ]', 'หมุน −15° / +15° (Shift = 90°)'], ['Shift+H / Shift+V', 'สะท้อน ซ้าย↔ขวา / บน↕ล่าง'], ['PageUp / PageDown', 'สูงขึ้น/ลดลง 1 ชั้น (Shift = 5 ชั้น)'], ['Ctrl+] / Ctrl+[', 'ขึ้นบนสุด / ลงล่างสุด'], ['Ctrl+Shift+L', 'ล็อก / ปลดล็อก'], ['Ctrl+Shift+H', 'ซ่อน / แสดง']]],
   ['มุมมองและไฟล์', [['ล้อเมาส์ · + / −', 'ซูม'], ['Space+ลาก · คลิกกลาง/ขวาลาก', 'เลื่อนแผนที่'], ['F · Shift+1 · Ctrl+0', 'ดูทั้งแผนที่'], ['Shift+2', 'ซูมไปที่ชิ้นที่เลือก'], ['Ctrl+S', 'บันทึกทันที'], ['Ctrl+Shift+S', 'ส่งออก JSON'], ['? · F1', 'หน้านี้']]],

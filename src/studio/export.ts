@@ -31,6 +31,7 @@ export function toRbxParts(p: Part, offset: V3 = [0, 0, 0]): RbxPart[] {
     return [{ cls: 'Part', shapeToken: 2, name: p.name, pos, R: m3mul(R, rotZ(Math.PI / 2)), size: [p.size[1], d, d], src: p }]
   }
   if (p.shape === 'CornerWedge') return [{ cls: 'CornerWedgePart', name: p.name, pos, R, size: p.size, src: p }]
+  if (p.shape === 'Mesh') return meshToWedges(p, offset)
   if (p.shape === 'Pyramid') {
     // พีระมิด = ลิ่มมุม 4 ชิ้น ยอดชนกันที่กลาง
     const [w, h, d] = p.size
@@ -82,6 +83,33 @@ export function toRbxParts(p: Part, offset: V3 = [0, 0, 0]): RbxPart[] {
   if (isFullRect(p.profile)) return [{ cls: 'Part', shapeToken: 1, name: p.name, pos, R, size: p.size, src: p }]
   const prof = (p.profile ?? []).map(([x, z]) => [x * p.size[0], z * p.size[2]] as [number, number])
   return prismToWedges(prof, p.size[1], [1, 0, 0, 0, 1, 0, 0, 0, 1], p, pos, R)
+}
+
+/** จำกัดจำนวนสามเหลี่ยมที่จะแปลงเป็น WedgePart (2 ชิ้นต่อสามเหลี่ยม) */
+export const MESH_TRI_LIMIT = 1500
+/** โมเดลที่ import → สามเหลี่ยมบาง ๆ ทำจาก WedgePart คู่ (เทคนิคมาตรฐานของ Roblox) · ถ้าเยอะเกิน → กล่องครอบ */
+function meshToWedges(p: Part, offset: V3): RbxPart[] {
+  const m = worldMesh(p)
+  const tris = m.idx.length / 3
+  if (tris > MESH_TRI_LIMIT) return [{ cls: 'Part', shapeToken: 1, name: `${p.name} (โมเดล ${tris} สามเหลี่ยม — ใช้ MeshPart แทน)`, pos: v3.add(p.pos, offset), R: eulerToM3(p.rot), size: p.size, src: { ...p, transparency: Math.max(p.transparency, 0.5) } }]
+  const out: RbxPart[] = []
+  const T = 0.05 // ความหนาแผ่น (studs)
+  for (let i = 0; i < m.idx.length; i += 3) {
+    const g = (k: number): V3 => { const j = m.idx[i + k] * 3; return [m.pos[j] + offset[0], m.pos[j + 1] + offset[1], m.pos[j + 2] + offset[2]] }
+    const A = g(0), B = g(1), C = g(2)
+    const nrm = v3.cross(v3.sub(B, A), v3.sub(C, A))
+    if (v3.len(nrm) < 1e-9) continue
+    const n = v3.norm(nrm), e1 = v3.norm(v3.sub(B, A)), e2 = v3.cross(e1, n)
+    // กรอบระนาบ: (x,y,z) → A + e1·x + n·y + e2·z  (คอลัมน์ e1, n, e2)
+    const F: M3 = [e1[0], n[0], e2[0], e1[1], n[1], e2[1], e1[2], n[2], e2[2]]
+    const to2 = (P: V3): [number, number] => { const d = v3.sub(P, A); return [v3.dot(d, e1), v3.dot(d, e2)] }
+    let col = p.color
+    if (m.col) { const j = m.idx[i] * 3, base = [parseInt(p.color.slice(1, 3), 16), parseInt(p.color.slice(3, 5), 16), parseInt(p.color.slice(5, 7), 16)]; col = '#' + [0, 1, 2].map((k) => Math.round(Math.min(255, base[k] * m.col![j + k])).toString(16).padStart(2, '0')).join('') }
+    for (const w of triangleToWedges(to2(A), to2(B), to2(C), T)) {
+      out.push({ cls: 'WedgePart', name: p.name, pos: v3.add(A, m3apply(F, w.c)), R: m3mul(F, w.R), size: w.size, src: { ...p, color: col } })
+    }
+  }
+  return out
 }
 
 /** รูปหลายเหลี่ยม (ระนาบ X-Z ของกรอบปริซึม) ยืดสูง depth → WedgePart · M = หมุนจากกรอบปริซึมเข้าพิกัดของชิ้น */
@@ -172,7 +200,7 @@ export function toOBJ(doc: StudioDoc, base: string): { obj: string; mtl: string 
     used.add(name)
     lines.push(`o ${name}`, `usemtl ${mk}`)
     const c = hexRGB(p.color)
-    for (let i = 0; i < m.pos.length; i += 3) lines.push(`v ${f(m.pos[i])} ${f(m.pos[i + 1])} ${f(m.pos[i + 2])} ${c[0].toFixed(4)} ${c[1].toFixed(4)} ${c[2].toFixed(4)}`)
+    for (let i = 0; i < m.pos.length; i += 3) { const vc = m.col ? [c[0] * m.col[i], c[1] * m.col[i + 1], c[2] * m.col[i + 2]] : c; lines.push(`v ${f(m.pos[i])} ${f(m.pos[i + 1])} ${f(m.pos[i + 2])} ${vc[0].toFixed(4)} ${vc[1].toFixed(4)} ${vc[2].toFixed(4)}`) }
     for (let i = 0; i < m.nrm.length; i += 3) lines.push(`vn ${f(m.nrm[i])} ${f(m.nrm[i + 1])} ${f(m.nrm[i + 2])}`)
     for (let i = 0; i < m.idx.length; i += 3) {
       const a = m.idx[i] + vOff, b = m.idx[i + 1] + vOff, cc = m.idx[i + 2] + vOff
@@ -242,12 +270,14 @@ export function toGLB(doc: StudioDoc): Uint8Array {
     }
     let min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity]
     for (let i = 0; i < m.pos.length; i += 3) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], m.pos[i + k]); max[k] = Math.max(max[k], m.pos[i + k]) }
-    const bvP = push(m.pos, 34962), bvN = push(m.nrm, 34962), bvI = push(new Uint32Array(m.idx), 34963)
+    const bvP = push(m.pos, 34962), bvN = push(m.nrm, 34962), bvC = m.col ? push(m.col, 34962) : -1, bvI = push(new Uint32Array(m.idx), 34963)
     accessors.push({ bufferView: bvP, componentType: 5126, count: m.pos.length / 3, type: 'VEC3', min, max })
     accessors.push({ bufferView: bvN, componentType: 5126, count: m.nrm.length / 3, type: 'VEC3' })
+    if (bvC >= 0) accessors.push({ bufferView: bvC, componentType: 5126, count: m.col!.length / 3, type: 'VEC3' })
     accessors.push({ bufferView: bvI, componentType: 5125, count: m.idx.length, type: 'SCALAR' })
     const a = accessors.length
-    meshes.push({ name: p.name || p.shape, primitives: [{ attributes: { POSITION: a - 3, NORMAL: a - 2 }, indices: a - 1, material: matIndex.get(mk) }] })
+    const attributes: Record<string, number> = bvC >= 0 ? { POSITION: a - 4, NORMAL: a - 3, COLOR_0: a - 2 } : { POSITION: a - 3, NORMAL: a - 2 }
+    meshes.push({ name: p.name || p.shape, primitives: [{ attributes, indices: a - 1, material: matIndex.get(mk) }] })
     nodes.push({ name: p.name || p.shape, mesh: meshes.length - 1 })
   }
   const bin = new Uint8Array(byteLen + ((4 - (byteLen % 4)) % 4))

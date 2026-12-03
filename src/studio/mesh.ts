@@ -1,8 +1,9 @@
 import type { Part, Shape } from './types'
 import type { M3, V3 } from './math'
 import { eulerToM3, m3apply } from './math'
+import { getAsset } from './assets'
 
-export interface Mesh { pos: Float32Array; nrm: Float32Array; idx: Uint32Array; edges: Float32Array }
+export interface Mesh { pos: Float32Array; nrm: Float32Array; idx: Uint32Array; edges: Float32Array; col?: Float32Array }
 
 // ---------- สามเหลี่ยมจากรูปหลายเหลี่ยม (ear clipping) ----------
 export function triangulate(pts: [number, number][]): [number, number, number][] {
@@ -210,7 +211,7 @@ function fixWinding(b: Builder) {
 }
 
 /** เส้นขอบที่มุมหักชัด (ใช้วาดกรอบเลือก) */
-function featureEdges(pos: Float32Array, idx: Uint32Array, shape: Shape): Float32Array {
+function featureEdges(pos: Float32Array, idx: Uint32Array, shape: Shape, sharp = 0.9): Float32Array {
   const key = (i: number) => `${pos[i * 3].toFixed(4)},${pos[i * 3 + 1].toFixed(4)},${pos[i * 3 + 2].toFixed(4)}`
   const map = new Map<string, { a: number; b: number; n: V3[] }>()
   for (let t = 0; t < idx.length; t += 3) {
@@ -225,7 +226,7 @@ function featureEdges(pos: Float32Array, idx: Uint32Array, shape: Shape): Float3
     }
   }
   const out: number[] = []
-  const limit = shape === 'Ball' ? -1 : 0.9 // ลูกบอลไม่วาดเส้นกรอบภายใน
+  const limit = shape === 'Ball' ? -1 : sharp // ลูกบอลไม่วาดเส้นกรอบภายใน
   for (const { a, b, n } of map.values()) {
     const sharp = n.length < 2 || n[0][0] * n[1][0] + n[0][1] * n[1][1] + n[0][2] * n[1][2] < limit
     if (shape === 'Ball' && n.length >= 2) continue
@@ -235,6 +236,9 @@ function featureEdges(pos: Float32Array, idx: Uint32Array, shape: Shape): Float3
 }
 
 const cache = new Map<string, Mesh>()
+const blockCache: { m?: Mesh } = {}
+function buildUnitMeshCached(_s: 'Block'): Mesh { return (blockCache.m ??= buildUnitMesh('Block')) }
+export function clearMeshCache(key?: string) { if (key) cache.delete(key); else cache.clear() }
 /** ค่าที่ใช้สร้างรูป (โปรไฟล์/สัดส่วน) ของชิ้นนี้ */
 export function shapeArgs(p: Part): { profile?: [number, number][]; ratio?: number } {
   if (p.shape === 'Prism') return { profile: p.profile }
@@ -243,6 +247,7 @@ export function shapeArgs(p: Part): { profile?: [number, number][]; ratio?: numb
   return {}
 }
 export function meshKey(p: Part) {
+  if (p.shape === 'Mesh') return 'Mesh:' + (getAsset(p.assetId) ? p.assetId : 'missing')
   if (p.shape === 'Prism') return 'Prism:' + JSON.stringify(p.profile ?? [])
   if (p.shape === 'Arch') return `Arch:${Math.round((p.param ?? 2) / p.size[0] * 1e4)}:${Math.round((p.param ?? 2) / p.size[1] * 1e4)}:${Math.round(p.size[0] / p.size[1] * 1e4)}`
   if (p.shape === 'Tube') return 'Tube:' + shapeArgs(p).ratio
@@ -251,6 +256,13 @@ export function meshKey(p: Part) {
 export function unitMesh(p: Part): Mesh {
   const k = meshKey(p)
   let m = cache.get(k)
+  if (!m && p.shape === 'Mesh') {
+    const a = getAsset(p.assetId)
+    if (!a) return buildUnitMeshCached('Block')
+    m = { pos: a.pos, nrm: a.nrm, idx: a.idx, col: a.col, edges: a.idx.length / 3 < 20000 ? featureEdges(a.pos, a.idx, 'Mesh', 0.7) : new Float32Array(0) }
+    cache.set(k, m)
+    return m
+  }
   if (!m) { const a = shapeArgs(p); m = buildUnitMesh(p.shape, a.profile, a.ratio); cache.set(k, m); if (cache.size > 300) cache.delete(cache.keys().next().value as string) }
   return m
 }
@@ -263,7 +275,7 @@ export function renderScale(p: Part): V3 {
 }
 
 /** จุดยอดในพิกัดโลก (ใช้ส่งออก OBJ/GLB) */
-export function worldMesh(p: Part): { pos: Float32Array; nrm: Float32Array; idx: Uint32Array } {
+export function worldMesh(p: Part): { pos: Float32Array; nrm: Float32Array; idx: Uint32Array; col?: Float32Array } {
   const m = unitMesh(p), R: M3 = eulerToM3(p.rot), s = renderScale(p)
   const pos = new Float32Array(m.pos.length), nrm = new Float32Array(m.nrm.length)
   for (let i = 0; i < m.pos.length; i += 3) {
@@ -274,5 +286,5 @@ export function worldMesh(p: Part): { pos: Float32Array; nrm: Float32Array; idx:
     const l = Math.hypot(n[0], n[1], n[2]) || 1
     nrm[i] = n[0] / l; nrm[i + 1] = n[1] / l; nrm[i + 2] = n[2] / l
   }
-  return { pos, nrm, idx: m.idx }
+  return { pos, nrm, idx: m.idx, col: m.col }
 }

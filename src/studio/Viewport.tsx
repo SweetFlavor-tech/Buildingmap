@@ -27,7 +27,28 @@ export const modalActive = { current: false }
 /** กำลังวาดแล้วดึง (กันคีย์ตัวเลขชนกับคีย์ลัด) */
 export const drawActive = { current: false }
 
-interface Draw { shape: 'rect' | 'circle' | 'poly'; y0: number; pts: V3[]; phase: 'base' | 'height'; h: number; typed: string }
+interface Frame { origin: V3; n: V3; u: V3; v: V3; host?: Part; k?: Axis; sgn?: number; iu?: Axis; iv?: Axis; hu?: number; hv?: number }
+interface Draw { shape: 'rect' | 'circle' | 'poly'; F: Frame; pts: [number, number][]; phase: 'base' | 'height'; h: number; typed: string }
+
+/** กล่องขนาด size (ศูนย์กลาง 0) ลบช่อง [lo,hi] → กล่องที่เหลือไม่เกิน 6 ชิ้น (พิกัดของชิ้น) */
+export function boxMinusBox(size: V3, lo: V3, hi: V3): { c: V3; size: V3 }[] {
+  const H0: V3 = v3.mul(size, -0.5), H1: V3 = v3.mul(size, 0.5)
+  const L: V3 = [0, 1, 2].map((k) => Math.max(H0[k], Math.min(H1[k], lo[k]))) as V3
+  const U: V3 = [0, 1, 2].map((k) => Math.max(H0[k], Math.min(H1[k], hi[k]))) as V3
+  const out: { c: V3; size: V3 }[] = []
+  const add = (a: V3, b: V3) => {
+    const sz = v3.sub(b, a)
+    if (sz.every((x) => x > 0.01)) out.push({ c: v3.mul(v3.add(a, b), 0.5), size: sz })
+  }
+  // ตามแกน 0 ทั้งก้อน → แกน 1 ภายในช่วงแกน 0 → แกน 2 ภายในช่วงแกน 0,1
+  add([H0[0], H0[1], H0[2]], [L[0], H1[1], H1[2]])
+  add([U[0], H0[1], H0[2]], [H1[0], H1[1], H1[2]])
+  add([L[0], H0[1], H0[2]], [U[0], L[1], H1[2]])
+  add([L[0], U[1], H0[2]], [U[0], H1[1], H1[2]])
+  add([L[0], L[1], H0[2]], [U[0], U[1], L[2]])
+  add([L[0], L[1], U[2]], [U[0], U[1], H1[2]])
+  return out
+}
 
 const snapV = (v: number, s: number) => (s > 0 ? Math.round(v / s) * s : Math.round(v * 1000) / 1000)
 const AX_NAME = ['X', 'Y', 'Z']
@@ -49,6 +70,8 @@ export default function Viewport() {
   const raf = useRef(0)
   const dr = useRef<Draw | null>(null)
   const cursor = useRef<V3 | null>(null)
+  const cursor2 = useRef<[number, number] | null>(null)
+  const hoverFrame = useRef<Frame | null>(null)
   const lastClick = useRef({ t: 0, x: 0, y: 0 })
   const spaceDown = useRef(false)
 
@@ -61,6 +84,8 @@ export default function Viewport() {
     const onFocus = (e: Event) => focusSelection(!!(e as CustomEvent).detail)
     const onView = (e: Event) => setView((e as CustomEvent).detail)
     window.addEventListener('nls-focus', onFocus)
+    const onAssets = () => draw()
+    window.addEventListener('nl-assets-changed', onAssets)
     window.addEventListener('nls-view', onView)
     return () => { ro.disconnect(); window.removeEventListener('nls-focus', onFocus); window.removeEventListener('nls-view', onView) }
   }, [])
@@ -110,17 +135,24 @@ export default function Viewport() {
       // ---- ภาพร่างวาดแล้วดึง ----
       const D = dr.current
       if (s.ui.drawShape) {
-        const O = [1, 0.48, 0.1, 1]
-        const base = D ? baseOutline(D, cursor.current) : []
+        const O = D?.phase === 'height' && D.F.host && D.h < 0 ? [0.9, 0.15, 0.15, 1] : [1, 0.48, 0.1, 1]
+        const base = D ? baseOutline(D, cursor2.current) : []
         const cp = cursor.current
-        if (!D && cp) { const k = r.worldPerPx(cp) * 8; lines.push(cp[0] - k, cp[1], cp[2], ...O, cp[0] + k, cp[1], cp[2], ...O, cp[0], cp[1], cp[2] - k, ...O, cp[0], cp[1], cp[2] + k, ...O) }
+        if (!D && cp) {
+          const F = hoverFrame.current, k = r.worldPerPx(cp) * 8, u = F?.u ?? [1, 0, 0], vv = F?.v ?? [0, 0, 1]
+          lines.push(...v3.add(cp, v3.mul(u, -k)), ...O, ...v3.add(cp, v3.mul(u, k)), ...O, ...v3.add(cp, v3.mul(vv, -k)), ...O, ...v3.add(cp, v3.mul(vv, k)), ...O)
+          if (F?.host) { // กรอบหน้าบล็อกที่จะวาดลง
+            const c4 = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => W(F, [a * F.hu!, b * F.hv!]))
+            for (let i = 0; i < 4; i++) lines.push(...c4[i], 0.1, 0.65, 1, 0.9, ...c4[(i + 1) % 4], 0.1, 0.65, 1, 0.9)
+          }
+        }
         for (let i = 0; i < base.length; i++) {
           if (D?.shape === 'poly' && D.phase === 'base' && i === base.length - 1) break
           const a = base[i], b = base[(i + 1) % base.length]
           lines.push(...a, ...O, ...b, ...O)
         }
         if (D?.phase === 'height' && Math.abs(D.h) > 1e-6) {
-          const top = base.map((p) => [p[0], p[1] + D.h, p[2]] as V3)
+          const top = base.map((p) => v3.add(p, v3.mul(D.F.n, D.h)))
           const step = Math.max(1, Math.floor(base.length / 16))
           for (let i = 0; i < top.length; i++) {
             lines.push(...top[i], ...O, ...top[(i + 1) % top.length], ...O)
@@ -273,78 +305,109 @@ export default function Viewport() {
   }
 
   // ---------- วาดแล้วดึง (แบบ Push/Pull) ----------
-  /** หาระนาบที่จะวาด: หน้าบนของชิ้นที่ชี้ (ถ้าหันขึ้น) ไม่งั้นพื้น y=0 */
-  function drawPlaneY(sx: number, sy: number): number {
+  /**
+   * หาระนาบที่จะวาด
+   * - สี่เหลี่ยมบนหน้าใดก็ได้ของ "บล็อก" → ระนาบของหน้านั้น (ดึงออก = ต่อเติม, ดันเข้า = เจาะรู)
+   * - หน้าบนที่หันขึ้นของชิ้นอื่น → ระนาบแนวนอนที่ความสูงนั้น
+   * - ไม่โดนอะไร → พื้น y = 0
+   */
+  function drawFrame(sx: number, sy: number, shape: Draw['shape']): Frame {
     const r = R.current!
     const hit = r.pick(sx, sy, sget().doc.parts)
     if (hit) {
-      const m = eulerToM3(hit.part.rot)
-      const n = v3.norm(m3apply(m, [hit.nLocal[0] / renderScaleSafe(hit.part)[0], hit.nLocal[1] / renderScaleSafe(hit.part)[1], hit.nLocal[2] / renderScaleSafe(hit.part)[2]]))
-      if (n[1] > 0.99) return Math.round(hit.point[1] * 1000) / 1000
+      const m = eulerToM3(hit.part.rot), sc = renderScaleSafe(hit.part)
+      const n = v3.norm(m3apply(m, [hit.nLocal[0] / sc[0], hit.nLocal[1] / sc[1], hit.nLocal[2] / sc[2]]))
+      const f = faceAxis(hit.nLocal)
+      if (shape === 'rect' && hit.part.shape === 'Block' && f && !hit.part.locked) {
+        const ax = (i: number): V3 => [m[i], m[3 + i], m[6 + i]]
+        const [iu, iv] = [0, 1, 2].filter((i) => i !== f.k) as [Axis, Axis]
+        const lo: V3 = [0, 0, 0]; lo[f.k] = (f.sgn * hit.part.size[f.k]) / 2
+        return { origin: v3.add(hit.part.pos, m3apply(m, lo)), n: v3.mul(ax(f.k), f.sgn), u: ax(iu), v: ax(iv), host: hit.part, k: f.k, sgn: f.sgn, iu, iv, hu: hit.part.size[iu] / 2, hv: hit.part.size[iv] / 2 }
+      }
+      if (n[1] > 0.99) return { origin: [0, Math.round(hit.point[1] * 1000) / 1000, 0], n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, 1] }
     }
-    return 0
+    return { origin: [0, 0, 0], n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, 1] }
   }
-  function planePoint(sx: number, sy: number, y: number, free: boolean): V3 | null {
+  /** จุดบนระนาบ → พิกัด 2 มิติ (u,v) ที่ snap แล้ว (บนหน้าบล็อก: snap จากขอบ และไม่ให้เกินหน้า) */
+  function framePoint(F: Frame, sx: number, sy: number, free: boolean): [number, number] | null {
     const r = R.current!
     const { ro, rd } = r.ray(sx, sy)
-    const p = rayPlane(ro, rd, [0, y, 0], [0, 1, 0])
-    if (!p) return null
+    const p = rayPlane(ro, rd, F.origin, F.n) ?? (() => { const t = closestOnLineToRay(F.origin, F.u, ro, rd); return v3.add(F.origin, v3.mul(F.u, t)) })()
+    const d = v3.sub(p, F.origin)
+    let a = v3.dot(d, F.u), b = v3.dot(d, F.v)
     const s = free ? 0 : sget().ui.snap
-    return [snapV(p[0], s), y, snapV(p[2], s)]
+    if (F.host) {
+      a = Math.max(-F.hu!, Math.min(F.hu!, snapV(a + F.hu!, s) - F.hu!))
+      b = Math.max(-F.hv!, Math.min(F.hv!, snapV(b + F.hv!, s) - F.hv!))
+    } else { a = snapV(a + F.origin[0] * 0, s); b = snapV(b, s) }
+    return [a, b]
   }
+  const W = (F: Frame, q: [number, number]): V3 => v3.add(F.origin, v3.add(v3.mul(F.u, q[0]), v3.mul(F.v, q[1])))
   function setDrawHud() {
-    const D = dr.current, c = cursor.current
+    const D = dr.current, c = cursor2.current
     const shape = sget().ui.drawShape
     const nm = { rect: 'สี่เหลี่ยม', circle: 'วงกลม', poly: 'หลายเหลี่ยม' }[shape ?? 'rect']
-    if (!D) { setHud(`วาด${nm}: คลิกบนพื้นหรือบนหลังคาตึกเพื่อเริ่ม${c ? ` · ความสูงระนาบ ${c[1]}` : ''} · Esc ออก`); return }
+    if (!D) {
+      const F = hoverFrame.current
+      setHud(`วาด${nm}: คลิกเพื่อเริ่ม${F?.host ? ` · บนหน้าของ ${F.host.name} (ดึงออก = ต่อเติม · ดันเข้า = เจาะรู)` : F ? ` · ระนาบสูง ${F.origin[1]}` : ''}${shape === 'rect' ? '' : ' · (เจาะรูได้ด้วยสี่เหลี่ยมบนบล็อก)'} · Esc ออก`)
+      return
+    }
     if (D.phase === 'base') {
-      if (D.shape === 'rect' && c) setHud(`สี่เหลี่ยม ${Math.abs(c[0] - D.pts[0][0])} × ${Math.abs(c[2] - D.pts[0][2])} studs · คลิกมุมตรงข้าม`)
-      else if (D.shape === 'circle' && c) { const rr = Math.hypot(c[0] - D.pts[0][0], c[2] - D.pts[0][2]); setHud(`วงกลม รัศมี ${Math.round(rr * 100) / 100} · ⌀ ${Math.round(rr * 200) / 100} studs · คลิกเพื่อกำหนดขนาด`) }
+      const p0 = D.pts[0]
+      if (D.shape === 'rect' && c) setHud(`สี่เหลี่ยม ${Math.round(Math.abs(c[0] - p0[0]) * 1000) / 1000} × ${Math.round(Math.abs(c[1] - p0[1]) * 1000) / 1000} studs · คลิกมุมตรงข้าม`)
+      else if (D.shape === 'circle' && c) { const rr = Math.hypot(c[0] - p0[0], c[1] - p0[1]); setHud(`วงกลม รัศมี ${Math.round(rr * 100) / 100} · ⌀ ${Math.round(rr * 200) / 100} studs · คลิกเพื่อกำหนดขนาด`) }
       else setHud(`หลายเหลี่ยม ${D.pts.length} จุด · คลิกจุดแรก/ดับเบิลคลิก/Enter เพื่อปิดรูป · Backspace ลบจุด`)
-    } else setHud(`ดึงขึ้น: สูง ${Math.round(D.h * 1000) / 1000} studs${D.typed ? ' (พิมพ์: ' + D.typed + ')' : ''} · ขยับเมาส์ขึ้น/ลง หรือพิมพ์ตัวเลขแล้วกด Enter · คลิกเพื่อสร้าง · Esc ยกเลิก`)
+      return
+    }
+    const h = Math.round(D.h * 1000) / 1000
+    const hole = D.F.host && h < 0
+    const thick = D.F.host ? D.F.host.size[D.F.k!] : 0
+    setHud(hole
+      ? `เจาะ${-h >= thick - 1e-6 ? 'ทะลุ' : 'ลึก ' + -h + ' studs'} (หนา ${thick}) · ดันเข้า/ดึงออก หรือพิมพ์ตัวเลข (ติดลบ = เจาะ) แล้ว Enter · คลิกเพื่อยืนยัน · Esc ยกเลิก`
+      : `${D.F.host ? 'ต่อเติมออก' : 'ดึงขึ้น'}: ${h} studs${D.typed ? ' (พิมพ์: ' + D.typed + ')' : ''} · ขยับเมาส์ หรือพิมพ์ตัวเลขแล้ว Enter${D.F.host ? ' (ติดลบ = เจาะรู)' : ''} · คลิกเพื่อสร้าง · Esc ยกเลิก`)
   }
-  function baseOutline(D: Draw, c: V3 | null): V3[] {
+  function baseOutline(D: Draw, c: [number, number] | null): V3[] {
     const p0 = D.pts[0]
     if (D.shape === 'rect') {
       const p1 = D.phase === 'height' ? D.pts[1] : c
       if (!p1) return []
-      return [[p0[0], D.y0, p0[2]], [p1[0], D.y0, p0[2]], [p1[0], D.y0, p1[2]], [p0[0], D.y0, p1[2]]]
+      return [W(D.F, [p0[0], p0[1]]), W(D.F, [p1[0], p0[1]]), W(D.F, [p1[0], p1[1]]), W(D.F, [p0[0], p1[1]])]
     }
     if (D.shape === 'circle') {
       const p1 = D.phase === 'height' ? D.pts[1] : c
       if (!p1) return []
-      const rr = Math.hypot(p1[0] - p0[0], p1[2] - p0[2])
+      const rr = Math.hypot(p1[0] - p0[0], p1[1] - p0[1])
       const out: V3[] = []
-      for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; out.push([p0[0] + Math.cos(t) * rr, D.y0, p0[2] + Math.sin(t) * rr]) }
+      for (let i = 0; i < 48; i++) { const t = (i / 48) * Math.PI * 2; out.push(W(D.F, [p0[0] + Math.cos(t) * rr, p0[1] + Math.sin(t) * rr])) }
       return out
     }
-    return D.phase === 'base' && c ? [...D.pts, c] : D.pts
+    return (D.phase === 'base' && c ? [...D.pts, c] : D.pts).map((q) => W(D.F, q))
   }
   function drawClick(sx: number, sy: number, dbl: boolean) {
     const shape = sget().ui.drawShape!
-    let D = dr.current
+    const D = dr.current
     if (!D) {
-      const y0 = drawPlaneY(sx, sy)
-      const p = planePoint(sx, sy, y0, false)
+      const F = drawFrame(sx, sy, shape)
+      const p = framePoint(F, sx, sy, false)
       if (!p) return
-      dr.current = { shape, y0, pts: [p], phase: 'base', h: 0, typed: '' }
+      dr.current = { shape, F, pts: [p], phase: 'base', h: 0, typed: '' }
       drawActive.current = true
-      cursor.current = p
+      cursor2.current = p
       setDrawHud(); draw(); return
     }
     if (D.phase === 'height') { finishDraw(); return }
-    const p = planePoint(sx, sy, D.y0, false)
+    const p = framePoint(D.F, sx, sy, false)
     if (!p) return
     if (D.shape === 'poly') {
-      const r = R.current!, f = r.project(D.pts[0])
+      const r = R.current!, f = r.project(W(D.F, D.pts[0]))
       if (D.pts.length >= 3 && (Math.hypot(f[0] - sx, f[1] - sy) < 10 || dbl)) { closePoly(); return }
       const last = D.pts[D.pts.length - 1]
-      if (last[0] !== p[0] || last[2] !== p[2]) D.pts.push(p)
+      if (last[0] !== p[0] || last[1] !== p[1]) D.pts.push(p)
       setDrawHud(); draw(); return
     }
     const p0 = D.pts[0]
-    if (D.shape === 'rect' && (p[0] === p0[0] || p[2] === p0[2])) { stoast('ลากให้มีทั้งความกว้างและความยาว'); return }
-    if (D.shape === 'circle' && Math.hypot(p[0] - p0[0], p[2] - p0[2]) < 0.05) { stoast('ขยับเมาส์ออกจากจุดศูนย์กลางก่อน (หรือลดระยะ snap)'); return }
+    if (D.shape === 'rect' && (p[0] === p0[0] || p[1] === p0[1])) { stoast('ลากให้มีทั้งความกว้างและความยาว'); return }
+    if (D.shape === 'circle' && Math.hypot(p[0] - p0[0], p[1] - p0[1]) < 0.05) { stoast('ขยับเมาส์ออกจากจุดศูนย์กลางก่อน (หรือลดระยะ snap)'); return }
     D.pts.push(p)
     startHeight(sx, sy)
   }
@@ -361,50 +424,92 @@ export default function Viewport() {
     const base = baseOutline(D, null)
     const c = base.reduce((a, p) => v3.add(a, v3.mul(p, 1 / base.length)), [0, 0, 0] as V3)
     const { ro, rd } = r.ray(sx, sy)
-    heightRef.current = { c, t0: closestOnLineToRay(c, [0, 1, 0], ro, rd) }
+    heightRef.current = { c, t0: closestOnLineToRay(c, D.F.n, ro, rd) }
     D.h = 0
     setDrawHud(); draw()
   }
   function drawMove(sx: number, sy: number, free: boolean) {
     const D = dr.current, r = R.current!
-    if (!D) { cursor.current = planePoint(sx, sy, drawPlaneY(sx, sy), free); setDrawHud(); draw(); return }
-    if (D.phase === 'base') { cursor.current = planePoint(sx, sy, D.y0, free); setDrawHud(); draw(); return }
+    if (!D) {
+      const F = drawFrame(sx, sy, sget().ui.drawShape!)
+      hoverFrame.current = F
+      const q = framePoint(F, sx, sy, free)
+      cursor.current = q ? W(F, q) : null
+      setDrawHud(); draw(); return
+    }
+    if (D.phase === 'base') { const q = framePoint(D.F, sx, sy, free); cursor2.current = q; cursor.current = q ? W(D.F, q) : null; setDrawHud(); draw(); return }
     const hr = heightRef.current!
     const { ro, rd } = r.ray(sx, sy)
     const s = free ? 0 : sget().ui.snap
-    D.h = snapV(closestOnLineToRay(hr.c, [0, 1, 0], ro, rd) - hr.t0, s)
+    let h = snapV(closestOnLineToRay(hr.c, D.F.n, ro, rd) - hr.t0, s)
+    if (D.F.host && h < 0) h = Math.max(h, -D.F.host.size[D.F.k!])
+    D.h = h
     D.typed = ''
     setDrawHud(); draw()
   }
-  function cancelDraw() { dr.current = null; drawActive.current = false; heightRef.current = null; setDrawHud(); draw() }
+  function cancelDraw() { dr.current = null; drawActive.current = false; heightRef.current = null; cursor2.current = null; setDrawHud(); draw() }
   function finishDraw() {
     const D = dr.current
     if (!D) return
     const h = D.h
-    if (Math.abs(h) < 0.05) { stoast('ขยับเมาส์ขึ้นเพื่อดึงให้สูง หรือพิมพ์ตัวเลขความสูง'); return }
-    const hh = Math.abs(h), yc = D.y0 + h / 2
+    if (Math.abs(h) < 0.05) { stoast('ขยับเมาส์เพื่อดึง/ดัน หรือพิมพ์ตัวเลขความสูง'); return }
+    const F = D.F, host = F.host
     let doc = sget().doc
-    let made: Part
+    const made: string[] = []
+    if (host && h < 0) {
+      if (D.shape !== 'rect') { stoast('เจาะรูได้ด้วยสี่เหลี่ยมเท่านั้น'); return }
+      // ---- เจาะรู: แบ่งบล็อกเป็นชิ้นรอบช่อง ----
+      const depth = Math.min(-h, host.size[F.k!])
+      const lo: V3 = [0, 0, 0], hi: V3 = [0, 0, 0]
+      const [a, b] = D.pts
+      lo[F.iu!] = Math.min(a[0], b[0]); hi[F.iu!] = Math.max(a[0], b[0])
+      lo[F.iv!] = Math.min(a[1], b[1]); hi[F.iv!] = Math.max(a[1], b[1])
+      const face = (F.sgn! * host.size[F.k!]) / 2, back = face - F.sgn! * depth
+      lo[F.k!] = Math.min(face, back); hi[F.k!] = Math.max(face, back)
+      const pieces = boxMinusBox(host.size, lo, hi)
+      const R3 = eulerToM3(host.rot)
+      doc = { ...doc, parts: doc.parts.filter((x) => x.id !== host.id) }
+      pieces.forEach((pc, i) => {
+        const r2 = makePart(doc, 'Block', v3.add(host.pos, m3apply(R3, pc.c)).map((v) => Math.round(v * 1000) / 1000) as V3, pc.size.map((v) => Math.round(v * 1000) / 1000) as V3,
+          { name: `${host.name}-${i + 1}`, rot: [...host.rot] as V3, color: host.color, material: host.material, transparency: host.transparency, anchored: host.anchored, canCollide: host.canCollide })
+        doc = r2.doc; made.push(r2.part.id)
+      })
+      scommit(doc)
+      sui({ selected: made })
+      stoast(`เจาะ${depth >= host.size[F.k!] - 1e-6 ? 'ทะลุ' : 'ลึก ' + depth + ' studs'} แล้ว — ${host.name} แบ่งเป็น ${pieces.length} ชิ้น (Ctrl+Z ย้อนได้)`)
+      cancelDraw()
+      return
+    }
+    const hh = Math.abs(h)
     if (D.shape === 'rect') {
       const [a, b] = D.pts
-      const r = makePart(doc, 'Block', [(a[0] + b[0]) / 2, yc, (a[2] + b[2]) / 2], [Math.abs(b[0] - a[0]), hh, Math.abs(b[2] - a[2])])
-      doc = r.doc; made = r.part
-    } else if (D.shape === 'circle') {
-      const [a, b] = D.pts
-      const d = Math.round(Math.hypot(b[0] - a[0], b[2] - a[2]) * 2000) / 1000
-      const r = makePart(doc, 'Cylinder', [a[0], yc, a[2]], [d, hh, d])
-      doc = r.doc; made = r.part
+      const cen2: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+      const pos = v3.add(W(F, cen2), v3.mul(F.n, h / 2))
+      if (host) {
+        const size: V3 = [0, 0, 0]; size[F.iu!] = Math.abs(b[0] - a[0]); size[F.iv!] = Math.abs(b[1] - a[1]); size[F.k!] = hh
+        const r2 = makePart(doc, 'Block', pos.map((v) => Math.round(v * 1000) / 1000) as V3, size, { rot: [...host.rot] as V3, color: host.color, material: host.material })
+        doc = r2.doc; made.push(r2.part.id)
+      } else {
+        const r2 = makePart(doc, 'Block', pos, [Math.abs(b[0] - a[0]), hh, Math.abs(b[1] - a[1])])
+        doc = r2.doc; made.push(r2.part.id)
+      }
     } else {
-      const xs = D.pts.map((p) => p[0]), zs = D.pts.map((p) => p[2])
-      const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs)
-      const w = Math.max(0.05, maxX - minX), d = Math.max(0.05, maxZ - minZ), cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2
-      const profile = D.pts.map((p) => [Math.round(((p[0] - cx) / w) * 1e5) / 1e5, Math.round(((p[2] - cz) / d) * 1e5) / 1e5] as [number, number])
-      const r = makePart(doc, 'Prism', [cx, yc, cz], [w, hh, d], { profile })
-      doc = r.doc; made = r.part
+      const y0 = F.origin[1], yc = y0 + h / 2
+      if (D.shape === 'circle') {
+        const [a, b] = D.pts
+        const dm = Math.round(Math.hypot(b[0] - a[0], b[1] - a[1]) * 2000) / 1000
+        const r2 = makePart(doc, 'Cylinder', [a[0], yc, a[1]], [dm, hh, dm]); doc = r2.doc; made.push(r2.part.id)
+      } else {
+        const xs = D.pts.map((p) => p[0]), zs = D.pts.map((p) => p[1])
+        const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs)
+        const w = Math.max(0.05, maxX - minX), d = Math.max(0.05, maxZ - minZ), cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2
+        const profile = D.pts.map((p) => [Math.round(((p[0] - cx) / w) * 1e5) / 1e5, Math.round(((p[1] - cz) / d) * 1e5) / 1e5] as [number, number])
+        const r2 = makePart(doc, 'Prism', [cx, yc, cz], [w, hh, d], { profile }); doc = r2.doc; made.push(r2.part.id)
+      }
     }
     scommit(doc)
-    sui({ selected: [made.id] })
-    stoast(`สร้าง${D.shape === 'rect' ? 'บล็อก' : D.shape === 'circle' ? 'ทรงกระบอก' : 'ปริซึม'} สูง ${hh} studs — วาดต่อได้เลย (Esc ออกจากเครื่องมือ)`)
+    sui({ selected: made })
+    stoast(`สร้าง${D.shape === 'rect' ? 'บล็อก' : D.shape === 'circle' ? 'ทรงกระบอก' : 'ปริซึม'} ${hh} studs — วาดต่อได้เลย (Esc ออกจากเครื่องมือ)`)
     cancelDraw()
   }
   useEffect(() => { if (!ui.drawShape) { if (dr.current) cancelDraw(); else setHud('') } else setDrawHud() }, [ui.drawShape])

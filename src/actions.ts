@@ -1,5 +1,6 @@
 import type { Building, Vec } from './types'
-import { commit, getState, isEditable, mapBuildings, setUI, toast } from './store'
+import { commit, getState, isEditable, mapBuildings, replaceDocSilently, setUI, toast } from './store'
+import { footprintKey, readModels, writeModels } from './studio/store'
 import { bbox, ensureCW, rotatePts, roundV } from './geometry'
 
 const selectedEditable = () => {
@@ -109,6 +110,19 @@ export function rotateSelection(deg: number) {
   const c: Vec = [(bb.minX + bb.maxX) / 2, (bb.minZ + bb.maxZ) / 2]
   const a = (deg * Math.PI) / 180
   commit(mapBuildings(getState().doc, list.map((b) => b.id), (b) => ({ ...b, points: rotatePts(b.points, c, a).map(roundV) })))
+  noteModelRotation(list.map((b) => b.id), deg)
+}
+/** หมุนตึกในผัง (องศา 2D) → หมุนโมเดล 3D ที่ผูกไว้ตาม และอัปเดตรูปฐานที่จำไว้ (ไม่ให้ขึ้น ⚠ ผิด ๆ) */
+export function noteModelRotation(ids: string[], deg2d: number) {
+  const models = readModels()
+  const withModel = ids.filter((id) => models[id])
+  if (!withModel.length || !deg2d) return
+  replaceDocSilently(mapBuildings(getState().doc, withModel, (b) => ({ ...b, modelRot: Math.round(((b.modelRot ?? 0) - deg2d) * 1000) / 1000 })))
+  for (const id of withModel) {
+    const b = getState().doc.buildings.find((x) => x.id === id)
+    if (b && models[id].link) models[id] = { ...models[id], link: { ...models[id].link!, footprint: footprintKey(b.points) } }
+  }
+  writeModels(models)
 }
 /** dir: 'front' | 'back' — ลำดับการวาด (ตึกที่อยู่หลังสุดวาดทับ) */
 export function reorder(dir: 'front' | 'back') {

@@ -11,6 +11,7 @@ export interface UI {
   snapOn: boolean
   heightUnit: 'studs' | 'floors'
   circleSides: number
+  cutWidth: number
   layers: { buildings: LayerState }
   showSettings: boolean
   showHelp: boolean
@@ -32,6 +33,7 @@ export const emptyDoc = (): Doc => ({
   buildings: [],
   nextId: 1,
   backgroundOpacity: 0.5,
+  objects: [],
   extras: {},
 })
 
@@ -46,6 +48,7 @@ let state: State = {
     snapOn: true,
     heightUnit: 'studs',
     circleSides: 32,
+    cutWidth: 8,
     layers: { buildings: { visible: true, locked: false, opacity: 1 } },
     showSettings: false,
     showHelp: false,
@@ -178,5 +181,8 @@ export function mapBuildings(doc: Doc, ids: Set<string> | string[], fn: (b: Buil
   })
   return changed ? { ...doc, buildings } : doc
 }
+
+/** แทนเอกสารโดยไม่เพิ่มประวัติ (ใช้ตอนหน้า 3D บันทึกวัตถุกลับ) */
+export function replaceDocSilently(doc: Doc) { setState((s) => ({ ...s, doc, dirty: true })) }
 
 export const isEditable = (b: Building) => !b.locked && !b.hidden && !state.ui.layers.buildings.locked
