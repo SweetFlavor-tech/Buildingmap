@@ -3,6 +3,7 @@ import { commit, getState, isEditable, mapBuildings, replaceDocSilently, setUI, 
 import { footprintKey, readModels, writeModels } from './studio/store'
 import { bbox, ensureCW, rotatePts, roundV } from './geometry'
 import { remapGroups } from './groups'
+import { nameCopies } from './naming'
 
 const selectedEditable = () => {
   const s = getState()
@@ -28,7 +29,7 @@ export function duplicateSelection() {
   if (!src.length) return
   const off = Math.max(s.ui.snapOn ? s.ui.snap : 0, 10)
   let next = s.doc.nextId
-  const copies: Building[] = remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => [p[0] + off, p[1] + off] as Vec) })))
+  const copies: Building[] = nameCopies(s.doc, remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => [p[0] + off, p[1] + off] as Vec) }))))
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })
   setUI({ selected: copies.map((b) => b.id), selVertex: null, tool: 'select' })
   toast(`ทำสำเนา ${copies.length} ชิ้น`)
@@ -92,7 +93,7 @@ export function paste(at: Vec | null, inPlace = false) {
     } else { dx = dz = Math.max(step, 10) }
   }
   let next = s.doc.nextId
-  const copies: Building[] = remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, hidden: false, points: b.points.map((p) => roundV([p[0] + dx, p[1] + dz])) })))
+  const copies: Building[] = nameCopies(s.doc, remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, hidden: false, points: b.points.map((p) => roundV([p[0] + dx, p[1] + dz])) }))))
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })
   setUI({ selected: copies.map((b) => b.id), selVertex: null, tool: 'select' })
   toast(`วาง ${copies.length} ชิ้น`)
@@ -226,11 +227,12 @@ export function arrayDuplicate(nx: number, nz: number, gap: number) {
   const bb = bbox(src.map((b) => b.points))
   const ox = bb.maxX - bb.minX + gap, oz = bb.maxZ - bb.minZ + gap
   let next = s.doc.nextId
-  const copies: Building[] = []
+  let copies: Building[] = []
   for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
     if (!i && !j) continue
-    for (const b of src) copies.push({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => roundV([p[0] + i * ox, p[1] + j * oz])) })
+    copies.push(...remapGroups(src.map((b) => ({ ...b, id: 'b' + next++, locked: false, points: b.points.map((p) => roundV([p[0] + i * ox, p[1] + j * oz])) }))))
   }
+  copies = nameCopies(s.doc, copies)
   commit({ ...s.doc, nextId: next, buildings: [...s.doc.buildings, ...copies] })
   setUI({ selected: [...src.map((b) => b.id), ...copies.map((b) => b.id)], selVertex: null })
   toast(`สร้างสำเนา ${copies.length} ชิ้น (${nx} × ${nz} ชุด)`)

@@ -8,6 +8,8 @@ import { readModels } from './studio/store'
 import { align, arrangeGrid, copySelection, cutSelection, arrayDuplicate, deleteSelection, distribute, duplicateSelection, mirrorSelection, patchSelected, reorder, snapSelectionToGrid } from './actions'
 import type { AlignMode } from './actions'
 import { PATH_OPS, groupSelection, pathfinder, ungroupSelection } from './groups'
+import { DEFAULT_PREFIX, planNames } from './naming'
+import type { NameMode, NameTarget } from './naming'
 
 const MIXED = Symbol('mixed')
 function common<T>(list: Building[], f: (b: Building) => T): T | typeof MIXED {
@@ -167,6 +169,7 @@ export default function Panel() {
             <Btn onClick={() => mirrorSelection('z')}>สะท้อน ↕</Btn>
             <Btn danger onClick={deleteSelection} title="Delete">ลบ</Btn>
           </div>
+          <AutoName hasSel />
           <p className="mt-3 text-xs leading-5 text-neutral-500">ลากจุดสี่เหลี่ยมเพื่อแก้รูป · ดับเบิลคลิกบนขอบเพื่อเพิ่มจุด · คลิกขวาที่จุด (หรือเลือกจุดแล้วกด Delete) เพื่อลบ · วงกลมด้านบน = หมุน · มุมกรอบ = ย่อ/ขยาย</p>
         </>
       )}
@@ -307,7 +310,47 @@ function NoSelection() {
       <Row label="ระยะกระโดดสุด"><Field type="number" min={0} value={doc.settings.maxJump} onCommit={(v) => setSettings('maxJump', v)} /><span className="text-xs">studs</span></Row>
       <Row label="ความสูงปีนได้"><Field type="number" min={0} value={doc.settings.climbHeight} onCommit={(v) => setSettings('climbHeight', v)} /><span className="text-xs">studs</span></Row>
       <p className="text-xs text-neutral-500">ขนาดแผนที่ปรับได้ที่ปุ่ม ⚙️ ตั้งค่า</p>
+      {doc.buildings.length > 0 && <AutoName hasSel={false} />}
     </>
+  )
+}
+
+function AutoName({ hasSel }: { hasSel: boolean }) {
+  const [mode, setMode] = useState<NameMode>('number')
+  const [target, setTarget] = useState<NameTarget>(hasSel ? 'selected' : 'unnamed')
+  const [prefix, setPrefix] = useState(DEFAULT_PREFIX)
+  const [cell, setCell] = useState('250')
+  const run = () => {
+    const s = getState()
+    const sel = new Set(s.ui.selected)
+    const t = target === 'selected' ? (hasSel ? sel : new Set<string>()) : null
+    const list = s.doc.buildings.filter((b) => !b.hidden && isEditable(b) && (t ? t.has(b.id) : target === 'unnamed' ? !b.name.trim() : true))
+    if (!list.length) { toast(target === 'unnamed' ? 'ทุกตึกมีชื่อแล้ว' : 'ไม่มีตึกให้ตั้งชื่อ (ตึกที่ล็อก/ซ่อนจะถูกข้าม)'); return }
+    const names = planNames(s.doc, list, mode, prefix, parseFloat(cell) || 250)
+    commit(mapBuildings(s.doc, [...names.keys()], (b) => ({ ...b, name: names.get(b.id)! })))
+    toast(`ตั้งชื่อแล้ว ${names.size} ตึก`)
+  }
+  const sm = 'rounded-md border border-neutral-300 px-1.5 py-0.5 text-sm outline-none focus:border-lumina'
+  return (
+    <div className="my-2 rounded-md border border-neutral-200 p-2">
+      <div className="mb-1.5 text-xs font-semibold text-neutral-600">🏷 ตั้งชื่ออัตโนมัติ</div>
+      <div className="mb-1.5 grid grid-cols-3 gap-1 text-xs">
+        {([['number', 'ลำดับ', 'ตึก 1, ตึก 2 …'], ['zone', 'โซน', 'ตามช่องตาราง เช่น B3-01'], ['role', 'ประเภท', 'ร้านค้า 1, บ้านซื้อได้ 2 …']] as const).map(([k, l, t]) => (
+          <button key={k} title={t} onClick={() => setMode(k)} className={`rounded-md border py-1 ${mode === k ? 'border-lumina bg-orange-50 text-lumina-dark' : 'border-neutral-300'}`}>{l}</button>
+        ))}
+      </div>
+      {mode === 'number' && <Row label="คำนำหน้า"><input className={sm + ' w-full'} value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder={DEFAULT_PREFIX} /></Row>}
+      {mode === 'zone' && <Row label="ขนาดโซน"><input type="number" min={10} className={sm + ' w-20'} value={cell} onChange={(e) => setCell(e.target.value)} /><span className="text-xs">studs (คอลัมน์ A, B… · แถว 1, 2…)</span></Row>}
+      <div className="flex items-center gap-1.5">
+        <select className={sm + ' flex-1'} value={target} onChange={(e) => setTarget(e.target.value as NameTarget)}>
+          {hasSel && <option value="selected">ตึกที่เลือก</option>}
+          <option value="unnamed">เฉพาะที่ยังไม่มีชื่อ</option>
+          <option value="all">ทุกตึก</option>
+        </select>
+        <Btn onClick={run}>ตั้งชื่อ</Btn>
+      </div>
+      <p className="mt-1.5 text-[11px] leading-4 text-neutral-500">เรียงจากซ้ายบน → ขวาล่าง · ตึกใหม่ได้ชื่อ "ตึก N" เอง · สำเนา/ชิ้นที่แตกออกได้ "-2, -3"</p>
+    </div>
   )
 }
 

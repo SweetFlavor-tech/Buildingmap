@@ -4,6 +4,7 @@ import type { Building, Vec } from './types'
 import { commit, getState, isEditable, setUI, toast } from './store'
 import { ensureCW, roundV } from './geometry'
 import { polyArea, simplify } from './clip'
+import { copyName } from './naming'
 
 const selectedEditable = () => {
   const s = getState()
@@ -78,7 +79,8 @@ export function pathfinder(op: PathOp) {
   const bottom = list[0], top = list[list.length - 1]
   const used = new Set(list.map((b) => b.id))
   let next = s.doc.nextId
-  const mk = (src: Building, pts: Vec[], keepId: boolean): Building => ({ ...src, id: keepId ? src.id : 'b' + next++, points: pts, modelRot: undefined })
+  const taken = new Set(s.doc.buildings.map((b) => b.name))
+  const mk = (src: Building, pts: Vec[], keepId: boolean): Building => ({ ...src, id: keepId ? src.id : 'b' + next++, name: keepId ? src.name : copyName(src.name, taken), points: pts, modelRot: undefined })
 
   let created: Building[] = []
   let holes = 0

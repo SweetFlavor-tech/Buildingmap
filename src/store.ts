@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import type { Building, Doc, LayerState, SnapStep, Tool } from './types'
 import { DEFAULT_ACCENT, DEFAULT_HEIGHT, HISTORY_LIMIT } from './constants'
+import { nextNumbered } from './naming'
 
 export interface UI {
   tool: Tool
@@ -178,7 +179,7 @@ export function loadDoc(doc: Doc) {
 export function newBuilding(doc: Doc, points: Building['points']): { doc: Doc; b: Building } {
   const b: Building = {
     id: 'b' + doc.nextId,
-    name: '',
+    name: nextNumbered(doc.buildings.map((x) => x.name)),
     points,
     height: DEFAULT_HEIGHT,
     role: 'normal',

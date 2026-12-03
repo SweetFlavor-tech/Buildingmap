@@ -13,6 +13,7 @@ import { cutByPath, polyArea, simplify } from './clip'
 import { noteModelRotation } from './actions'
 import { BgLayer, BgPanel, bgPointerDown, loadBg, setBg, useBg } from './background'
 import { groupSelection, ungroupSelection } from './groups'
+import { copyName } from './naming'
 import { copySelection, cutSelection, deleteSelection, duplicateSelection, heightStep, mirrorSelection, nudge, paste, reorder, rotateSelection, toggleFlag } from './actions'
 
 type Guide =
@@ -636,7 +637,8 @@ export default function Canvas() {
           const pieces = [...r.pieces].sort((a, c) => polyArea(c) - polyArea(a))
           const idx = buildings.findIndex((x) => x.id === b.id)
           if (!pieces.length) { buildings.splice(idx, 1); gone++; continue }
-          const repl = pieces.map((pts, i) => ({ ...b, id: i === 0 ? b.id : 'b' + next++, name: i === 0 || !b.name ? b.name : `${b.name} (${i + 1})`, points: ensureCW(pts) }))
+          const taken = new Set(doc.buildings.map((x) => x.name))
+          const repl = pieces.map((pts, i) => ({ ...b, id: i === 0 ? b.id : 'b' + next++, name: i === 0 ? b.name : copyName(b.name, taken), points: ensureCW(pts) }))
           buildings.splice(idx, 1, ...repl)
           newSel.push(...repl.map((x) => x.id))
         }
