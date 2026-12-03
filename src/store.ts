@@ -18,6 +18,10 @@ export interface UI {
   showHelp: boolean
   /** กำลังแก้ไขภายในกลุ่มนี้ (ดับเบิลคลิกเข้า) — เลือกทีละตึกได้ */
   groupEdit: string | null
+  /** ไม้บรรทัด (Shift): เทียบเฉพาะของที่อยู่ใกล้ในระยะนี้บนจอ (px) */
+  rulerReach: number
+  /** ไม้บรรทัด: ห่างแนวไม่เกินนี้ (px บนจอ) ถึงจะดูด */
+  rulerTol: number
 }
 
 export interface State {
@@ -40,6 +44,12 @@ export const emptyDoc = (): Doc => ({
   extras: {},
 })
 
+const RULER_KEY = 'neolumina.ruler.v1'
+function loadRuler(): { rulerReach: number; rulerTol: number } {
+  const d = { rulerReach: 220, rulerTol: 10 }
+  try { const v = JSON.parse(localStorage.getItem(RULER_KEY) || '{}'); return { rulerReach: +v.rulerReach > 0 ? +v.rulerReach : d.rulerReach, rulerTol: +v.rulerTol > 0 ? +v.rulerTol : d.rulerTol } } catch { return d }
+}
+
 let state: State = {
   doc: emptyDoc(),
   ui: {
@@ -56,6 +66,7 @@ let state: State = {
     showSettings: false,
     showHelp: false,
     groupEdit: null,
+    ...loadRuler(),
   },
   past: [],
   future: [],
@@ -86,6 +97,7 @@ export function setUI(patch: Partial<UI>) {
   setState((s) => {
     const ui = { ...s.ui, ...patch }
     if (patch.selected) ui.selected = expandGroups(s.doc, s.ui.selected, patch.selected, ui.groupEdit)
+    if (patch.rulerReach != null || patch.rulerTol != null) { try { localStorage.setItem(RULER_KEY, JSON.stringify({ rulerReach: ui.rulerReach, rulerTol: ui.rulerTol })) } catch { /* */ } }
     return { ...s, ui }
   })
 }

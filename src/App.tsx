@@ -231,6 +231,31 @@ export default function App() {
   )
 }
 
+function RulerSettings() {
+  const reach = useStore((s) => s.ui.rulerReach)
+  const tol = useStore((s) => s.ui.rulerTol)
+  return (
+    <div className="mt-4 rounded-md border border-neutral-200 p-3">
+      <div className="mb-2 text-xs font-semibold text-neutral-700">📏 ไม้บรรทัด (กด Shift ค้างตอนลาก)</div>
+      <label className="flex items-center gap-2 text-xs text-neutral-600" title="เทียบเฉพาะตึก/จุดที่อยู่ใกล้ในระยะนี้บนจอ">ระยะเทียบ
+        <input type="range" min={40} max={1000} step={20} value={reach} className="flex-1 accent-orange-500" onChange={(e) => setUI({ rulerReach: +e.target.value })} />
+        <span className="w-16 text-right">{reach >= 1000 ? 'ทั้งจอ' : `${reach} px`}</span>
+      </label>
+      <label className="mt-1.5 flex items-center gap-2 text-xs text-neutral-600" title="ห่างแนวไม่เกินเท่านี้ถึงจะดูด">แรงดูด
+        <input type="range" min={3} max={30} step={1} value={tol} className="flex-1 accent-orange-500" onChange={(e) => setUI({ rulerTol: +e.target.value })} />
+        <span className="w-16 text-right">{tol} px</span>
+      </label>
+      <div className="mt-1.5 flex items-center gap-1.5 text-xs">
+        <span className="text-neutral-500">ค่าสำเร็จรูป</span>
+        {([['ใกล้', 120, 8], ['ปกติ', 220, 10], ['ไกล', 500, 14]] as const).map(([l, r, t]) => (
+          <button key={l} className={`rounded border px-2 py-0.5 ${reach === r && tol === t ? 'border-lumina bg-orange-50' : 'border-neutral-300'}`} onClick={() => setUI({ rulerReach: r, rulerTol: t })}>{l}</button>
+        ))}
+      </div>
+      <p className="mt-1.5 text-[11px] leading-4 text-neutral-500">คิดเป็นพิกเซลบนจอ — ซูมออกจะเทียบได้ไกลขึ้นตามไปด้วย · ปรับแล้วมีผลทันที</p>
+    </div>
+  )
+}
+
 function SettingsModal() {
   const doc = useStore((s) => s.doc)
   const [w, setW] = useState(String(doc.size.w))
@@ -250,6 +275,7 @@ function SettingsModal() {
           <label className="text-xs text-neutral-600">กว้าง (studs, แกน X)<input type="number" min={100} className="mt-1 w-full rounded-md border border-neutral-300 px-2 py-1 text-sm" value={w} onChange={(e) => setW(e.target.value)} /></label>
           <label className="text-xs text-neutral-600">ยาว (studs, แกน Z)<input type="number" min={100} className="mt-1 w-full rounded-md border border-neutral-300 px-2 py-1 text-sm" value={h} onChange={(e) => setH(e.target.value)} /></label>
         </div>
+        <RulerSettings />
         <p className="mt-2 text-xs leading-5 text-neutral-500">(0,0) อยู่กลางแผนที่ · +X = ตะวันออก · +Z = ใต้ · 1 stud = 0.28 ม.<br />ค่าความสูงต่อชั้น / ระยะกระโดด / ความสูงปีน แก้ได้ในแผงขวาตอนไม่ได้เลือกตึก</p>
         <div className="mt-4 flex justify-end gap-2">
           <button className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm" onClick={() => setUI({ showSettings: false })}>ยกเลิก</button>
