@@ -77,29 +77,37 @@ const BuildingShape = memo(function BuildingShape({ b, selected }: { b: Building
   )
 })
 
-/** หาการเลื่อนที่ทำให้ตึกที่กำลังย้าย "ติด" กับจุดยอด/ขอบของตึกอื่น (จุดยอดชนะขอบ) */
-function magnetMove(base: Doc, ids: string[], dx: number, dz: number, tol: number): { dx: number; dz: number; at: Vec; guide: Guide } | null {
+/** Shift ค้างตอนลาก = snap แบบไม้บรรทัด: ให้ขอบซ้าย/กลาง/ขวา (และบน/กลาง/ล่าง) ของที่ลาก ตรงแนวกับตึกอื่น
+ *  แต่ละแกนแยกกัน · ไม่ดูดให้ตึกชิดกัน · แกนที่ไม่เจอแนว → ปัดตามกริด */
+function alignMove(base: Doc, ids: string[], dx: number, dz: number, tol: number, step: number): { dx: number; dz: number; lines: [Vec, Vec][]; at: Vec } {
   const idSet = new Set(ids)
-  const moving = base.buildings.filter((b) => idSet.has(b.id)).map((b) => b.points.map((p) => [p[0] + dx, p[1] + dz] as Vec))
-  const others = base.buildings.filter((b) => !idSet.has(b.id) && !b.hidden).map((b) => b.points)
-  if (!moving.length || !others.length) return null
-  let best: { d: number; ox: number; oz: number; at: Vec; guide: Guide } | null = null
-  const consider = (d: number, ox: number, oz: number, at: Vec, guide: Guide) => { if (d < tol && (!best || d < best.d)) best = { d, ox, oz, at, guide } }
-  // 1) จุดยอดชนจุดยอด
-  for (const poly of moving) for (const p of poly) for (const o of others) for (const q of o) {
-    const d = Math.hypot(q[0] - p[0], q[1] - p[1]); consider(d * 0.5, q[0] - p[0], q[1] - p[1], q, { kind: 'vertex', at: q })
+  const moving = base.buildings.filter((b) => idSet.has(b.id))
+  const others = base.buildings.filter((b) => !idSet.has(b.id) && !b.hidden)
+  const mb = bbox(moving.map((b) => b.points))
+  const mx = [mb.minX, (mb.minX + mb.maxX) / 2, mb.maxX].map((v) => v + dx)
+  const mz = [mb.minZ, (mb.minZ + mb.maxZ) / 2, mb.maxZ].map((v) => v + dz)
+  type T = { v: number; lo: number; hi: number }
+  const tx: T[] = [], tz: T[] = []
+  for (const o of others) {
+    const ob = bbox([o.points])
+    for (const v of [ob.minX, (ob.minX + ob.maxX) / 2, ob.maxX, ...o.points.map((p) => p[0])]) tx.push({ v, lo: ob.minZ, hi: ob.maxZ })
+    for (const v of [ob.minZ, (ob.minZ + ob.maxZ) / 2, ob.maxZ, ...o.points.map((p) => p[1])]) tz.push({ v, lo: ob.minX, hi: ob.maxX })
   }
-  // 2) จุดยอดของเราแตะขอบตึกอื่น / จุดยอดตึกอื่นแตะขอบของเรา
-  for (const poly of moving) for (const p of poly) for (const o of others) for (let i = 0; i < o.length; i++) {
-    const a = o[i], b = o[(i + 1) % o.length], r = closestOnSeg(p, a, b)
-    consider(r.d, r.q[0] - p[0], r.q[1] - p[1], r.q, { kind: 'edge', a, b, at: r.q })
+  const best = (ms: number[], ts: T[]) => {
+    let r: { off: number; d: number } | null = null
+    for (const m of ms) for (const t of ts) { const d = Math.abs(t.v - m); if (d < tol && (!r || d < r.d)) r = { off: t.v - m, d } }
+    return r
   }
-  for (const o of others) for (const q of o) for (const poly of moving) for (let i = 0; i < poly.length; i++) {
-    const a = poly[i], b = poly[(i + 1) % poly.length], r = closestOnSeg(q, a, b)
-    consider(r.d, q[0] - r.q[0], q[1] - r.q[1], q, { kind: 'edge', a: [a[0] + q[0] - r.q[0], a[1] + q[1] - r.q[1]], b: [b[0] + q[0] - r.q[0], b[1] + q[1] - r.q[1]], at: q })
-  }
-  const b = best as { d: number; ox: number; oz: number; at: Vec; guide: Guide } | null
-  return b ? { dx: dx + b.ox, dz: dz + b.oz, at: b.at, guide: b.guide } : null
+  const bx = best(mx, tx), bz = best(mz, tz)
+  if (bx) dx += bx.off; else if (step) dx = Math.round(dx / step) * step
+  if (bz) dz += bz.off; else if (step) dz = Math.round(dz / step) * step
+  // เส้นนำ: ทุกแนวที่ตรงกันพอดีหลัง snap
+  const lines: [Vec, Vec][] = []
+  const z0 = mb.minZ + dz, z1 = mb.maxZ + dz, x0 = mb.minX + dx, x1 = mb.maxX + dx
+  const fx = [x0, (x0 + x1) / 2, x1], fz = [z0, (z0 + z1) / 2, z1]
+  if (bx) { const seen = new Set<number>(); for (const t of tx) for (const m of fx) if (Math.abs(t.v - m) < 0.01 && !seen.has(Math.round(t.v * 100))) { seen.add(Math.round(t.v * 100)); lines.push([[t.v, Math.min(z0, t.lo) - 10], [t.v, Math.max(z1, t.hi) + 10]]) } }
+  if (bz) { const seen = new Set<number>(); for (const t of tz) for (const m of fz) if (Math.abs(t.v - m) < 0.01 && !seen.has(Math.round(t.v * 100))) { seen.add(Math.round(t.v * 100)); lines.push([[Math.min(x0, t.lo) - 10, t.v], [Math.max(x1, t.hi) + 10, t.v]]) } }
+  return { dx, dz, lines, at: [(x0 + x1) / 2, (z0 + z1) / 2] }
 }
 
 export default function Canvas() {
@@ -466,10 +474,10 @@ export default function Canvas() {
         g.moved = true
         let dx = w[0] - g.start[0], dz = w[1] - g.start[1]
         if (e.shiftKey && !e.altKey) {
-          // กด Shift ค้าง = ดูดเข้าจุดยอด/ขอบของตึกอื่น (ใช้ได้แม้ปิด snap) ถ้าไม่เจอ → ปัดตามกริด
-          const m = magnetMove(g.base, g.ids, dx, dz, (SNAP_PX * 1.5) / vref.current.s)
-          if (m) { dx = m.dx; dz = m.dz; setSnapRes({ p: m.at, guide: m.guide }) }
-          else { const step = st.ui.snap || 1; dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step; setSnapRes(null) }
+          // กด Shift ค้าง = snap แบบไม้บรรทัด (เรียงแนวกับตึกอื่น ใช้ได้แม้ปิด snap)
+          const m = alignMove(g.base, g.ids, dx, dz, (SNAP_PX * 1.5) / vref.current.s, st.ui.snap || 1)
+          dx = m.dx; dz = m.dz
+          setSnapRes(m.lines.length ? { p: m.at, guide: { kind: 'align', at: m.at, lines: m.lines } } : null)
         } else {
           const step = st.ui.snapOn ? st.ui.snap : 0
           if (step && !e.altKey) { dx = Math.round(dx / step) * step; dz = Math.round(dz / step) * step }
