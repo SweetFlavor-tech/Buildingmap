@@ -576,6 +576,7 @@ export default function Canvas() {
     const st = getState()
     switch (g.kind) {
       case 'move':
+        setSnapRes(null)
         if (g.moved) {
           liveDoc(mapBuildings(st.doc, g.ids, (b) => ({ ...b, points: b.points.map(roundV) })))
           endGesture()
@@ -1100,6 +1101,6 @@ function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
         ? (drafting ? 'คลิก = มุมแหลม · คลิกค้างแล้วลาก = จุดโค้ง · คลิกจุดแรก/ดับเบิลคลิก/Enter ปิดรูป · Shift ล็อกมุม · Backspace ลบจุดล่าสุด · Esc ยกเลิก' : 'Pen: คลิกวางจุด หรือคลิกค้างแล้วลากเพื่อดึงเส้นโค้ง')
         : tool === 'circle'
         ? 'ลากจากจุดกึ่งกลางออกไป = วงกลม · Shift = วงรี · Alt ปิด snap'
-        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากตึกแล้วกด Shift ค้าง = ดูดติดตึกอื่น · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
+        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากตึกแล้วกด Shift ค้าง = เรียงแนวกับตึกอื่น (ไม้บรรทัด) · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
   return <div className="pointer-events-none absolute top-2 left-1/2 max-w-[80%] -translate-x-1/2 rounded-md border border-neutral-300 bg-white/90 px-3 py-1 text-center text-xs text-neutral-600">{t}</div>
 }
