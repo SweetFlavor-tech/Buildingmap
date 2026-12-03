@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import Canvas from './Canvas'
+import Studio from './studio/Studio'
+import { readModels, saveNow as saveStudio } from './studio/store'
+import { buildingCenter, partsFromBuilding } from './studio/sactions'
+import { toRbxmx } from './studio/export'
 import Panel from './Panel'
 import { commit, getState, loadDoc, redo, setState, setUI, undo, useStore } from './store'
 import type { SnapStep, Tool } from './types'
@@ -13,6 +17,7 @@ const TOOLS: { key: Tool; label: string; icon: string; kbd: string }[] = [
   { key: 'polygon', label: 'หลายเหลี่ยม', icon: '⬠', kbd: 'P' },
   { key: 'rect', label: 'สี่เหลี่ยม', icon: '▭', kbd: 'R' },
   { key: 'circle', label: 'วงกลม', icon: '○', kbd: 'C' },
+  { key: 'pen', label: 'Pen', icon: '✒', kbd: 'B' },
 ]
 
 function TB({ children, onClick, on, title, disabled }: { children: ReactNode; onClick: () => void; on?: boolean; title?: string; disabled?: boolean }) {
@@ -24,7 +29,27 @@ function TB({ children, onClick, on, title, disabled }: { children: ReactNode; o
   )
 }
 
+function TopNav({ route }: { route: 'map' | 'studio' }) {
+  const tab = (r: 'map' | 'studio', label: string) => (
+    <a href={r === 'map' ? '#/' : '#/studio'} onClick={() => { if (route === 'studio' && r === 'map') saveStudio() }}
+      className={`flex h-full items-center border-b-2 px-3 text-sm ${route === r ? 'border-lumina font-semibold text-neutral-900' : 'border-transparent text-neutral-500 hover:text-neutral-800'}`}>{label}</a>
+  )
+  return (
+    <nav className="flex h-9 shrink-0 items-stretch gap-1 border-b border-neutral-300 bg-neutral-50 px-3">
+      <div className="mr-3 flex items-center gap-1.5 text-sm font-bold tracking-wide whitespace-nowrap"><span className="inline-block h-3.5 w-3.5 rotate-45 bg-lumina" />NEO LUMINA</div>
+      {tab('map', '🗺 ผังเมือง')}
+      {tab('studio', '🧊 ออกแบบตึก 3D')}
+    </nav>
+  )
+}
+
 export default function App() {
+  const [route, setRoute] = useState<'map' | 'studio'>(() => (window.location.hash.startsWith('#/studio') ? 'studio' : 'map'))
+  useEffect(() => {
+    const on = () => setRoute(window.location.hash.startsWith('#/studio') ? 'studio' : 'map')
+    window.addEventListener('hashchange', on)
+    return () => window.removeEventListener('hashchange', on)
+  }, [])
   const ui = useStore((s) => s.ui)
   const past = useStore((s) => s.past.length)
   const future = useStore((s) => s.future.length)
@@ -48,8 +73,16 @@ export default function App() {
       setState((s) => (t ? { ...s, dirty: false, savedAt: t } : s))
     }
     const id = setInterval(save, AUTOSAVE_MS)
+    const saveNow = () => {
+      if (pendingRef.current) { setState((s) => ({ ...s, toast: { msg: 'กู้คืนหรือทิ้งงานค้างก่อน (แถบสีเหลือง)', t: Date.now() } })); return }
+      const t = saveDraft()
+      setState((s) => (t ? { ...s, dirty: false, savedAt: t, toast: { msg: '💾 บันทึกแล้ว', t: Date.now() } } : { ...s, toast: { msg: 'บันทึกไม่สำเร็จ', t: Date.now() } }))
+    }
+    const exp = () => exportRef.current()
     window.addEventListener('beforeunload', save)
-    return () => { clearInterval(id); window.removeEventListener('beforeunload', save) }
+    window.addEventListener('nl-save', saveNow)
+    window.addEventListener('nl-export', exp)
+    return () => { clearInterval(id); window.removeEventListener('beforeunload', save); window.removeEventListener('nl-save', saveNow); window.removeEventListener('nl-export', exp) }
   }, [])
   useEffect(() => {
     if (!toastV) return
@@ -70,7 +103,9 @@ export default function App() {
 
   const exportText = () => JSON.stringify(toExportJSON(getState().doc), null, 2)
   const say = (msg: string) => setState((s) => ({ ...s, toast: { msg, t: Date.now() } }))
+  const exportRef = useRef(() => {})
   const onExport = () => { downloadText(exportText(), `neolumina-blockout-${new Date().toISOString().slice(0, 10)}.json`); say('ส่งออก JSON แล้ว') }
+  exportRef.current = onExport
   const onCopy = async () => {
     try { await navigator.clipboard.writeText(exportText()); say('คัดลอก JSON ไปคลิปบอร์ดแล้ว') }
     catch { say('คัดลอกไม่ได้ (เบราว์เซอร์ไม่อนุญาต) — ใช้ปุ่มส่งออกแทน') }
@@ -93,15 +128,34 @@ export default function App() {
   }
   const fmtTime = (t: number) => new Date(t).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
+  const exportCity = () => {
+    const d = getState().doc
+    const models = readModels()
+    const list = d.buildings.filter((b) => !b.hidden).map((b) => {
+      const m = models[b.id]
+      const parts = m ? m.parts : partsFromBuilding(b, 'solid', d.settings.floorHeight).parts
+      return { name: (b.name || b.id) + (m ? '' : ' (blockout)'), parts, offset: buildingCenter(b) }
+    })
+    if (!list.length) { say('ผังยังไม่มีตึก'); return }
+    downloadText(toRbxmx(list, 'NEO LUMINA City'), `neolumina-city-${new Date().toISOString().slice(0, 10)}.rbxmx`, 'application/xml')
+    const nm = list.filter((_, i) => models[d.buildings.filter((b) => !b.hidden)[i].id]).length
+    say(`ส่งออกทั้งเมือง ${list.length} ตึก (ใช้โมเดล 3D ${nm} ตึก) — ลากไฟล์ใส่ Roblox Studio ได้เลย`)
+  }
+
+  if (route === 'studio') return (
+    <div className="flex h-full flex-col">
+      <TopNav route={route} />
+      <Studio />
+    </div>
+  )
+
   return (
     <div className="flex h-full flex-col">
+      <TopNav route={route} />
       <header className="flex h-12 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-neutral-300 bg-white px-3">
-        <div className="mr-2 flex items-center gap-1.5 font-bold tracking-wide whitespace-nowrap">
-          <span className="inline-block h-4 w-4 rotate-45 bg-lumina" />NEO LUMINA <span className="hidden font-normal text-neutral-500 2xl:inline">Block Editor</span>
-        </div>
         {TOOLS.map((t) => (
-          <TB key={t.key} on={ui.tool === t.key} title={`${t.key === 'select' ? t.label : 'ตึก' + t.label} (${t.kbd})`} onClick={() => setUI({ tool: t.key })}>
-            <span className="text-base leading-none">{t.icon}</span>{t.label}<kbd className="ml-0.5 text-[10px] text-neutral-400">{t.kbd}</kbd>
+          <TB key={t.key} on={ui.tool === t.key} title={`${t.key === 'select' || t.key === 'pen' ? t.label : 'ตึก' + t.label} (${t.kbd})`} onClick={() => setUI({ tool: t.key })}>
+            <span className="text-base leading-none">{t.icon}</span><span className="hidden xl:inline">{t.label}</span><kbd className="ml-0.5 text-[10px] text-neutral-400">{t.kbd}</kbd>
           </TB>
         ))}
         <span className="mx-0.5 h-6 w-px shrink-0 bg-neutral-300" />
@@ -121,10 +175,12 @@ export default function App() {
         </div>
         <TB title="ดูทั้งแผนที่ (F)" onClick={() => window.dispatchEvent(new Event('nl-fit'))}>⤢</TB>
         <TB title="ตั้งค่า" onClick={() => setUI({ showSettings: true })}>⚙️</TB>
+        <TB title="คีย์ลัดทั้งหมด (?)" onClick={() => setUI({ showHelp: true })}>⌨️</TB>
         <span className="flex-1" />
         <span className="mr-1 hidden text-xs whitespace-nowrap text-neutral-500 2xl:inline">{savedAt ? `บันทึก ${fmtTime(savedAt)}${dirty ? ' •' : ''}` : dirty ? 'ยังไม่ได้บันทึก' : ''}</span>
         <TB title="นำเข้าไฟล์ JSON" onClick={() => fileRef.current?.click()}>⬆ นำเข้า</TB>
         <TB title="คัดลอก JSON ไปคลิปบอร์ด" onClick={onCopy}>📋 คัดลอก</TB>
+        <TB title="ส่งออกทั้งเมืองเป็นไฟล์ Roblox (.rbxmx) — ตึกที่มีโมเดล 3D จะใช้โมเดล ที่เหลือเป็นก้อน blockout" onClick={exportCity}>🟧 .rbxmx</TB>
         <button onClick={onExport} className="flex h-8 items-center rounded-md bg-lumina px-3 text-sm font-semibold whitespace-nowrap text-white hover:bg-lumina-dark">⬇ ส่งออก JSON</button>
         <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = '' }} />
       </header>
@@ -144,6 +200,7 @@ export default function App() {
 
       <div className={`pointer-events-none fixed top-16 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-neutral-800 px-4 py-2 text-sm text-white shadow-lg transition-opacity ${showToast ? 'opacity-95' : 'opacity-0'}`}>{toastV?.msg}</div>
       {ui.showSettings && <SettingsModal />}
+      {ui.showHelp && <HelpModal />}
     </div>
   )
 }
@@ -172,6 +229,36 @@ function SettingsModal() {
           <button className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm" onClick={() => setUI({ showSettings: false })}>ยกเลิก</button>
           <button className="rounded-md bg-lumina px-3 py-1.5 text-sm font-semibold text-white" onClick={apply}>ตกลง</button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+const KEYS: [string, [string, string][]][] = [
+  ['เครื่องมือ', [['V', 'เลือก'], ['P', 'ตึกหลายเหลี่ยม'], ['R', 'ตึกสี่เหลี่ยม'], ['C', 'ตึกวงกลม (Shift = วงรี)'], ['B', 'Pen — คลิก = มุม, คลิกค้างลาก = โค้ง'], ['N', 'เปิด/ปิด snap ทั้งหมด'], ['Alt (ค้าง)', 'ปิด snap ชั่วคราว'], ['Shift (ค้าง)', 'ล็อกมุมทีละ 15°']]],
+  ['แก้ไข', [['Ctrl+C / X / V', 'คัดลอก / ตัด / วาง (วางที่ตำแหน่งเมาส์)'], ['Ctrl+Shift+V', 'วางที่ตำแหน่งเดิม'], ['Ctrl+D', 'ทำสำเนา'], ['Ctrl+A', 'เลือกทั้งหมด'], ['Delete', 'ลบ (หรือลบจุดยอดที่เลือก)'], ['Ctrl+Z', 'ย้อนกลับ (ระหว่างวาด = ลบจุดล่าสุด)'], ['Ctrl+Y / Ctrl+Shift+Z', 'ทำซ้ำ'], ['Esc', 'ยกเลิกการวาด / ยกเลิกการเลือก']]],
+  ['จัดการชิ้นที่เลือก', [['ลูกศร', 'ขยับตามระยะ snap (Shift = ×10)'], ['[ / ]', 'หมุน −15° / +15° (Shift = 90°)'], ['Shift+H / Shift+V', 'สะท้อน ซ้าย↔ขวา / บน↕ล่าง'], ['PageUp / PageDown', 'สูงขึ้น/ลดลง 1 ชั้น (Shift = 5 ชั้น)'], ['Ctrl+] / Ctrl+[', 'ขึ้นบนสุด / ลงล่างสุด'], ['Ctrl+Shift+L', 'ล็อก / ปลดล็อก'], ['Ctrl+Shift+H', 'ซ่อน / แสดง']]],
+  ['มุมมองและไฟล์', [['ล้อเมาส์ · + / −', 'ซูม'], ['Space+ลาก · คลิกกลาง/ขวาลาก', 'เลื่อนแผนที่'], ['F · Shift+1 · Ctrl+0', 'ดูทั้งแผนที่'], ['Shift+2', 'ซูมไปที่ชิ้นที่เลือก'], ['Ctrl+S', 'บันทึกทันที'], ['Ctrl+Shift+S', 'ส่งออก JSON'], ['? · F1', 'หน้านี้']]],
+]
+
+function HelpModal() {
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) setUI({ showHelp: false }) }}>
+      <div className="max-h-[88vh] w-full max-w-3xl overflow-y-auto rounded-xl bg-white p-5 shadow-xl">
+        <div className="mb-3 flex items-center"><h2 className="flex-1 text-base font-semibold">คีย์ลัด</h2><button className="rounded-md border border-neutral-300 px-3 py-1 text-sm" onClick={() => setUI({ showHelp: false })}>ปิด</button></div>
+        <div className="grid gap-x-6 gap-y-4 md:grid-cols-2">
+          {KEYS.map(([title, rows]) => (
+            <div key={title}>
+              <h3 className="mb-1 text-xs font-semibold text-neutral-500">{title}</h3>
+              <table className="w-full text-sm"><tbody>
+                {rows.map(([k, d]) => (
+                  <tr key={k} className="border-b border-neutral-100"><td className="py-1 pr-2 whitespace-nowrap"><kbd className="rounded border border-neutral-300 bg-neutral-50 px-1.5 text-xs">{k}</kbd></td><td className="py-1 text-neutral-700">{d}</td></tr>
+                ))}
+              </tbody></table>
+            </div>
+          ))}
+        </div>
+        <p className="mt-3 text-xs text-neutral-500">คีย์ลัดใช้ได้แม้คีย์บอร์ดเป็นภาษาไทย · Mac ใช้ ⌘ แทน Ctrl</p>
       </div>
     </div>
   )

@@ -1,13 +1,15 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as RPointerEvent, MouseEvent as RMouseEvent } from 'react'
 import type { Building, Doc, Vec } from './types'
+import type { PenAnchor } from './geometry'
 import {
   beginGesture, cancelGesture, commit, endGesture, getState, isEditable, liveDoc, mapBuildings,
   newBuilding, redo, setUI, toast, undo, useStore,
 } from './store'
-import { arcThrough, bbox, centroid, closestOnSeg, dist, ellipsePts, ensureCW, fmtM, fmtStuds, rotatePts, roundV, scalePts, signedArea } from './geometry'
+import { arcThrough, flattenPen, handleIn, bbox, centroid, closestOnSeg, dist, ellipsePts, ensureCW, fmtM, fmtStuds, rotatePts, roundV, scalePts, signedArea } from './geometry'
 import { ANGLE_STEP_DEG, SNAP_PX, roleColor } from './constants'
-import { deleteSelection, duplicateSelection } from './actions'
+import { readModels } from './studio/store'
+import { copySelection, cutSelection, deleteSelection, duplicateSelection, heightStep, mirrorSelection, nudge, paste, reorder, rotateSelection, toggleFlag } from './actions'
 
 type Guide =
   | { kind: 'vertex'; at: Vec }
@@ -24,6 +26,7 @@ type Gesture =
   | { kind: 'box'; a: Vec; add: boolean }
   | { kind: 'rect'; a: Vec }
   | { kind: 'circle'; c: Vec }
+  | { kind: 'pen'; i: number; sx: number; sy: number; dragging: boolean }
   | { kind: 'bend'; id: string; i: number; base: Doc; a: Vec; b: Vec; moved: boolean }
   | { kind: 'scale'; base: Doc; ids: string[]; anchor: Vec; corner: Vec }
   | { kind: 'rotate'; base: Doc; ids: string[]; c: Vec; a0: number }
@@ -72,6 +75,10 @@ export default function Canvas() {
   const [snapRes, setSnapRes] = useState<SnapResult | null>(null)
   const [boxSel, setBoxSel] = useState<{ a: Vec; b: Vec } | null>(null)
   const [rectDraft, setRectDraft] = useState<{ a: Vec; b: Vec } | null>(null)
+  const [pen, setPen] = useState<PenAnchor[]>([])
+  const penRef = useRef(pen)
+  penRef.current = pen
+  const mouseRef = useRef<Vec | null>(null)
   const [circleDraft, setCircleDraft] = useState<{ c: Vec; rx: number; rz: number } | null>(null)
   const circleRef = useRef(circleDraft)
   circleRef.current = circleDraft
@@ -102,6 +109,15 @@ export default function Canvas() {
     setView({ s: Math.min(w / (d.size.w * 1.1), h / (d.size.h * 1.1)), x: w / 2, y: h / 2 })
   }
   const sizeRef = useRef(size)
+  const zoomToSelection = () => {
+    const st = getState()
+    const list = st.doc.buildings.filter((b) => st.ui.selected.includes(b.id) && !b.hidden)
+    if (!list.length) { toast('ยังไม่ได้เลือกอะไร'); return }
+    const bb = bbox(list.map((b) => b.points))
+    const { w, h } = sizeRef.current
+    const s = Math.min(60, Math.min(w / ((bb.maxX - bb.minX) * 1.4 + 20), h / ((bb.maxZ - bb.minZ) * 1.4 + 20)))
+    setView({ s, x: w / 2 - ((bb.minX + bb.maxX) / 2) * s, y: h / 2 - ((bb.minZ + bb.maxZ) / 2) * s })
+  }
   sizeRef.current = size
   useEffect(() => {
     if (!fitted.current && size.w && size.h) { fitted.current = true; fitView() }
@@ -202,6 +218,10 @@ export default function Canvas() {
       const d = draftRef.current
       return snapPoint(w, { shift, alt, prev: d[d.length - 1], extra: d })
     }
+    if (tool === 'pen') {
+      const a = penRef.current
+      return snapPoint(w, { shift, alt, prev: a[a.length - 1]?.p, extra: a.map((x) => x.p) })
+    }
     if (tool === 'rect' || tool === 'circle') return snapPoint(w, { shift: false, alt })
     return null
   }
@@ -218,7 +238,19 @@ export default function Canvas() {
     setUI({ selected: [b.id], selVertex: null })
     setDraft([])
   }
-  const cancelDraw = () => { setDraft([]); setRectDraft(null); setCircleDraft(null); if (gest.current?.kind === 'rect' || gest.current?.kind === 'circle') gest.current = null }
+  function finishPen() {
+    const an = penRef.current
+    if (an.length < 2) { toast('ต้องมีอย่างน้อย 2 จุด (และมีส่วนโค้ง) หรือ 3 จุด'); return }
+    let pts = flattenPen(an, true).map(roundV)
+    pts = pts.filter((p, i) => dist(p, pts[(i + 1) % pts.length]) > 0.01)
+    if (pts.length < 3 || Math.abs(signedArea(pts)) < 1) { toast('รูปเล็กหรือแบนเกินไป — ลากเพื่อสร้างส่วนโค้ง หรือเพิ่มจุด'); return }
+    if (pts.length > 600) { toast('จุดเยอะเกินไป'); return }
+    const { doc: nd, b } = newBuilding(getState().doc, ensureCW(pts))
+    commit(nd)
+    setUI({ selected: [b.id], selVertex: null })
+    setPen([])
+  }
+  const cancelDraw = () => { setPen([]); setDraft([]); setRectDraft(null); setCircleDraft(null); if (gest.current?.kind === 'rect' || gest.current?.kind === 'circle') gest.current = null }
 
   // ---------- เมาส์ ----------
   const onPointerDown = (e: RPointerEvent<SVGSVGElement>) => {
@@ -239,6 +271,20 @@ export default function Canvas() {
     const st = getState()
     const tool = st.ui.tool
 
+    if (tool === 'pen') {
+      if (st.ui.layers.buildings.locked || !st.ui.layers.buildings.visible) { toast('เลเยอร์ตึกถูกซ่อนหรือล็อกอยู่'); return }
+      const an = penRef.current
+      const r = snapPoint(w, { shift: e.shiftKey, alt: e.altKey, prev: an[an.length - 1]?.p, extra: an.map((x) => x.p) })
+      if (an.length >= 2) {
+        const f = S(an[0].p)
+        if (Math.hypot(f[0] - sp[0], f[1] - sp[1]) <= SNAP_PX || dbl) { finishPen(); return }
+      }
+      const last = an[an.length - 1]
+      if (last && dist(last.p, r.p) < 0.01) return
+      setPen([...an, { p: r.p }])
+      gest.current = { kind: 'pen', i: an.length, sx: sp[0], sy: sp[1], dragging: false }
+      return
+    }
     if (tool === 'polygon') {
       if (st.ui.layers.buildings.locked || !st.ui.layers.buildings.visible) { toast('เลเยอร์ตึกถูกซ่อนหรือล็อกอยู่'); return }
       const d = draftRef.current
@@ -341,6 +387,7 @@ export default function Canvas() {
   const onPointerMove = (e: RPointerEvent<SVGSVGElement>) => {
     const sp = screenPt(e), w = toWorld(sp)
     setMouse(w)
+    mouseRef.current = w
     lastRaw.current = { w, shift: e.shiftKey, alt: e.altKey }
     const g = gest.current
     if (!g) { setSnapRes(previewFor(w, e.shiftKey, e.altKey)); return }
@@ -375,6 +422,16 @@ export default function Canvas() {
           b = [g.a[0] + Math.sign(b[0] - g.a[0] || 1) * s, g.a[1] + Math.sign(b[1] - g.a[1] || 1) * s]
         }
         setRectDraft({ a: g.a, b })
+        break
+      }
+      case 'pen': {
+        if (!g.dragging && Math.hypot(sp[0] - g.sx, sp[1] - g.sy) < 4) return
+        g.dragging = true
+        let h = w
+        const step = st.ui.snapOn && !e.altKey ? st.ui.snap : 0
+        if (step) h = [Math.round(h[0] / step) * step, Math.round(h[1] / step) * step]
+        setPen((an) => an.map((a, k) => (k === g.i ? { ...a, h } : a)))
+        setSnapRes(null)
         break
       }
       case 'bend': {
@@ -521,8 +578,22 @@ export default function Canvas() {
     }
     const c = e.code, ctrl = e.ctrlKey || e.metaKey
     const st = getState()
-    if (ctrl && c === 'KeyZ') { e.preventDefault(); if (e.shiftKey) redo(); else if (draftRef.current.length) setDraft(draftRef.current.slice(0, -1)); else undo(); return }
-    if (ctrl && (c === 'KeyY' || c === 'KeyX')) { e.preventDefault(); redo(); return }
+    if (st.ui.showHelp || st.ui.showSettings) { if (c === 'Escape') setUI({ showHelp: false, showSettings: false }); return }
+    const drawing = draftRef.current.length > 0 || penRef.current.length > 0
+    const popPoint = () => { if (penRef.current.length) setPen(penRef.current.slice(0, -1)); else setDraft(draftRef.current.slice(0, -1)) }
+    if (ctrl && c === 'KeyZ') { e.preventDefault(); if (e.shiftKey) redo(); else if (drawing) popPoint(); else undo(); return }
+    if (ctrl && c === 'KeyY') { e.preventDefault(); redo(); return }
+    if (ctrl && c === 'KeyC') { e.preventDefault(); copySelection(); return }
+    if (ctrl && c === 'KeyX') { e.preventDefault(); cutSelection(); return }
+    if (ctrl && c === 'KeyV') { e.preventDefault(); cancelDraw(); paste(e.shiftKey ? null : mouseRef.current, e.shiftKey); return }
+    if (ctrl && c === 'KeyS') { e.preventDefault(); window.dispatchEvent(new Event(e.shiftKey ? 'nl-export' : 'nl-save')); return }
+    if (ctrl && (c === 'Equal' || c === 'NumpadAdd')) { e.preventDefault(); zoomAt(sizeRef.current.w / 2, sizeRef.current.h / 2, 1.25); return }
+    if (ctrl && (c === 'Minus' || c === 'NumpadSubtract')) { e.preventDefault(); zoomAt(sizeRef.current.w / 2, sizeRef.current.h / 2, 0.8); return }
+    if (ctrl && (c === 'Digit0' || c === 'Numpad0')) { e.preventDefault(); fitView(); return }
+    if (ctrl && c === 'BracketRight') { e.preventDefault(); reorder('front'); return }
+    if (ctrl && c === 'BracketLeft') { e.preventDefault(); reorder('back'); return }
+    if (ctrl && e.shiftKey && c === 'KeyL') { e.preventDefault(); toggleFlag('locked'); return }
+    if (ctrl && e.shiftKey && c === 'KeyH') { e.preventDefault(); toggleFlag('hidden'); return }
     if (ctrl && c === 'KeyD') { e.preventDefault(); duplicateSelection(); return }
     if (ctrl && c === 'KeyA') { e.preventDefault(); setUI({ tool: 'select', selected: visible.filter((b) => !b.locked).map((b) => b.id), selVertex: null }); return }
     if (ctrl) return
@@ -534,21 +605,39 @@ export default function Canvas() {
       return
     }
     if (c === 'Escape') {
-      if (draftRef.current.length || rectRef.current || circleRef.current) cancelDraw()
+      if (drawing || rectRef.current || circleRef.current) cancelDraw()
       else if (st.ui.selVertex) setUI({ selVertex: null })
       else if (st.ui.selected.length) setUI({ selected: [] })
       return
     }
-    if (c === 'Enter' || c === 'NumpadEnter') { if (draftRef.current.length) closePolygon(); return }
+    if (c === 'Enter' || c === 'NumpadEnter') { if (penRef.current.length) finishPen(); else if (draftRef.current.length) closePolygon(); return }
     if (c === 'Backspace' || c === 'Delete') {
       e.preventDefault()
-      if (draftRef.current.length) { setDraft(draftRef.current.slice(0, -1)); return }
+      if (drawing) { popPoint(); return }
       if (st.ui.selVertex) { deleteVertex(st.ui.selVertex.i); return }
       deleteSelection()
       return
     }
+    if (e.key === '?' || c === 'F1') { e.preventDefault(); setUI({ showHelp: true }); return }
+    // ลูกศร = ขยับ (Shift ×10)
+    const arrows: Record<string, Vec> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }
+    if (arrows[c] && st.ui.selected.length && !drawing) {
+      e.preventDefault()
+      const base = st.ui.snapOn && st.ui.snap ? st.ui.snap : 1
+      const m = base * (e.shiftKey ? 10 : 1)
+      nudge(arrows[c][0] * m, arrows[c][1] * m)
+      return
+    }
+    if (c === 'BracketLeft' || c === 'BracketRight') { rotateSelection((c === 'BracketLeft' ? -1 : 1) * (e.shiftKey ? 90 : 15)); return }
+    if (c === 'PageUp' || c === 'PageDown') { e.preventDefault(); heightStep((c === 'PageUp' ? 1 : -1) * (e.shiftKey ? 5 : 1)); return }
+    if (e.shiftKey && c === 'KeyH') { mirrorSelection('x'); return }
+    if (e.shiftKey && c === 'KeyV') { mirrorSelection('z'); return }
+    if (e.shiftKey && c === 'Digit1') { fitView(); return }
+    if (e.shiftKey && c === 'Digit2') { zoomToSelection(); return }
+    if (!ctrl && (c === 'Equal' || c === 'NumpadAdd')) { zoomAt(sizeRef.current.w / 2, sizeRef.current.h / 2, 1.25); return }
+    if (!ctrl && (c === 'Minus' || c === 'NumpadSubtract')) { zoomAt(sizeRef.current.w / 2, sizeRef.current.h / 2, 0.8); return }
     if (e.shiftKey || e.altKey) return
-    const tools: Record<string, 'select' | 'polygon' | 'rect' | 'circle'> = { KeyV: 'select', KeyP: 'polygon', KeyR: 'rect', KeyC: 'circle' }
+    const tools: Record<string, 'select' | 'polygon' | 'rect' | 'circle' | 'pen'> = { KeyV: 'select', KeyP: 'polygon', KeyR: 'rect', KeyC: 'circle', KeyB: 'pen' }
     if (tools[c]) { cancelDraw(); setUI({ tool: tools[c] }); return }
     if (c === 'KeyN') { const on = !st.ui.snapOn; setUI({ snapOn: on }); toast(on ? 'เปิด snap' : 'ปิด snap ทั้งหมด'); return }
     if (c === 'KeyF') { fitView(); return }
@@ -571,7 +660,7 @@ export default function Canvas() {
     return () => { window.removeEventListener('keydown', kd); window.removeEventListener('keyup', ku); window.removeEventListener('blur', blur) }
   }, [])
   // เปลี่ยนเครื่องมือ → ล้างภาพร่าง
-  useEffect(() => { if (ui.tool !== 'polygon') setDraft([]); setSnapRes(null) }, [ui.tool])
+  useEffect(() => { if (ui.tool !== 'polygon') setDraft([]); if (ui.tool !== 'pen') setPen([]); setSnapRes(null) }, [ui.tool])
 
   // ---------- วาด ----------
   const half = { w: doc.size.w / 2, h: doc.size.h / 2 }
@@ -598,6 +687,8 @@ export default function Canvas() {
   const selEditable = selB.length > 0 && selB.every(isEditable)
   const selBox = selB.length && ui.tool === 'select' ? bbox(selB.map((b) => b.points)) : null
 
+  const [models, setModels] = useState(() => readModels())
+  useEffect(() => { const on = () => setModels(readModels()); window.addEventListener('nl-models-changed', on); return () => window.removeEventListener('nl-models-changed', on) }, [])
   const labels = useMemo(() => {
     if (view.s < 0.12) return []
     const out: { id: string; p: Vec; t1: string; t2: string }[] = []
@@ -607,10 +698,10 @@ export default function Canvas() {
       if ((bb.maxX - bb.minX) * view.s < 46 || (bb.maxZ - bb.minZ) * view.s < 22) continue
       const c = cachedCentroid(b.points)
       const h = ui.heightUnit === 'floors' ? `${fmtStuds(b.height / fh)} ชั้น` : `${fmtStuds(b.height)}`
-      out.push({ id: b.id, p: [view.x + c[0] * view.s, view.y + c[1] * view.s], t1: b.name || '', t2: `↑${h}${b.climbable ? '' : ' · ห้ามปีน'}` })
+      out.push({ id: b.id, p: [view.x + c[0] * view.s, view.y + c[1] * view.s], t1: b.name || '', t2: `${models[b.id] ? '🧊 ' : ''}↑${h}${b.climbable ? '' : ' · ห้ามปีน'}` })
     }
     return out
-  }, [visible, view, ui.heightUnit, doc.settings.floorHeight])
+  }, [visible, view, ui.heightUnit, doc.settings.floorHeight, models])
 
   const cursor = gest.current?.kind === 'pan' ? 'grabbing' : ui.tool === 'select' ? 'default' : 'crosshair'
   const preview = snapRes?.p
@@ -635,7 +726,7 @@ export default function Canvas() {
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={() => { cancelGesture(); gest.current = null; setBoxSel(null); setRectDraft(null); setCircleDraft(null) }}
-        onPointerLeave={() => { if (!gest.current) { setMouse(null); setSnapRes(null) } }}
+        onPointerLeave={() => { if (!gest.current) { setMouse(null); mouseRef.current = null; setSnapRes(null) } }}
         onContextMenu={onContextMenu}
       >
         {/* พื้นที่แผนที่ */}
@@ -731,6 +822,38 @@ export default function Canvas() {
           const f = S(gd.from), t = S(gd.at), dx = t[0] - f[0], dy = t[1] - f[1], L = Math.hypot(dx, dy) || 1
           return <line x1={f[0] - dx / L * 2000} y1={f[1] - dy / L * 2000} x2={f[0] + dx / L * 2000} y2={f[1] + dy / L * 2000} stroke={blue} strokeDasharray="6 4" strokeOpacity={0.8} pointerEvents="none" />
         })()}
+        {pen.length > 0 && (() => {
+          const P = (v: Vec) => S(v).join(' ')
+          let d = `M${P(pen[0].p)}`
+          for (let i = 1; i < pen.length; i++) {
+            const a = pen[i - 1], b = pen[i]
+            d += a.h || b.h ? ` C${P(a.h ?? a.p)} ${P(handleIn(b) ?? b.p)} ${P(b.p)}` : ` L${P(b.p)}`
+          }
+          const last = pen[pen.length - 1]
+          const dragging = gest.current?.kind === 'pen'
+          let pv = ''
+          if (preview && !dragging) pv = last.h ? `M${P(last.p)} C${P(last.h)} ${P(preview)} ${P(preview)}` : `M${P(last.p)} L${P(preview)}`
+          const first = pen[0]
+          const closeD = pen.length >= 2 ? `M${P(last.p)} ${last.h || first.h ? `C${P(last.h ?? last.p)} ${P(handleIn(first) ?? first.p)} ${P(first.p)}` : `L${P(first.p)}`}` : ''
+          const nearStart = pen.length >= 2 && preview && dist(preview, first.p) * view.s <= SNAP_PX
+          return (
+            <g pointerEvents="none">
+              {pen.length >= 2 && <path d={d + closeD.replace(/^M[^CL]+/, ' ')} fill="#ff7a1a" fillOpacity={0.12} stroke="none" />}
+              <path d={d} fill="none" stroke="#ff7a1a" strokeWidth={2} />
+              {closeD && <path d={closeD} fill="none" stroke="#ff7a1a" strokeDasharray="4 4" strokeOpacity={0.55} />}
+              {pv && <path d={pv} fill="none" stroke="#ff7a1a" strokeWidth={1.5} strokeDasharray="5 3" />}
+              {pen.map((a, i) => {
+                const q = S(a.p), hi = handleIn(a)
+                return (
+                  <g key={i}>
+                    {a.h && hi && (() => { const o = S(a.h), n = S(hi); return <><line x1={n[0]} y1={n[1]} x2={o[0]} y2={o[1]} stroke="#14a3ff" /><circle cx={o[0]} cy={o[1]} r={3.5} fill="#14a3ff" /><circle cx={n[0]} cy={n[1]} r={3.5} fill="#fff" stroke="#14a3ff" /></> })()}
+                    <rect x={q[0] - 4} y={q[1] - 4} width={8} height={8} fill={i === 0 ? '#ff7a1a' : '#fff'} stroke="#ff7a1a" strokeWidth={2} transform={i === 0 && nearStart ? `rotate(45 ${q[0]} ${q[1]})` : undefined} />
+                  </g>
+                )
+              })}
+            </g>
+          )
+        })()}
         {circleDraft && (() => {
           const pts = ellipsePts(circleDraft.c, circleDraft.rx, circleDraft.rz, ui.circleSides).map(S)
           const c = S(circleDraft.c)
@@ -745,11 +868,11 @@ export default function Canvas() {
             </g>
           )
         })()}
-        {preview && (ui.tool === 'polygon' || ui.tool === 'rect' || ui.tool === 'circle') && !rectDraft && !circleDraft && (() => {
+        {preview && (ui.tool === 'polygon' || ui.tool === 'rect' || ui.tool === 'circle' || ui.tool === 'pen') && !rectDraft && !circleDraft && (() => {
           const q = S(preview)
-          const last = draft[draft.length - 1]
+          const last = ui.tool === 'pen' ? pen[pen.length - 1]?.p : draft[draft.length - 1]
           let info = ''
-          if (ui.tool === 'polygon' && last) {
+          if ((ui.tool === 'polygon' || ui.tool === 'pen') && last && !(gest.current?.kind === 'pen')) {
             const L = dist(last, preview)
             let ang = Math.round(Math.atan2(preview[1] - last[1], preview[0] - last[0]) * 180 / Math.PI)
             if (ang < 0) ang += 360
@@ -775,7 +898,7 @@ export default function Canvas() {
         <div>{scaleBar.n} studs ≈ {fmtM(scaleBar.n)}</div>
         <div className="ml-auto mt-0.5 h-1.5 border-x-2 border-b-2 border-neutral-800" style={{ width: scaleBar.px }} />
       </div>
-      <Hint tool={ui.tool} drafting={draft.length > 0} />
+      <Hint tool={ui.tool} drafting={draft.length > 0 || pen.length > 0} />
       {ui.tool === 'circle' && (
         <label className="absolute top-12 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-lumina bg-white px-2 py-1 text-xs shadow-sm" title="มากขึ้น = กลมขึ้น แต่จุดยอดเยอะขึ้น">
           จำนวนด้านของวงกลม
@@ -796,6 +919,8 @@ function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
         : 'ตึกหลายเหลี่ยม: คลิกวางจุดแรก (snap จุดยอด/ขอบตึกอื่น มีเส้นนำสีฟ้า)'
       : tool === 'rect'
         ? 'ลากเป็นกรอบเพื่อสร้างตึก · Shift = จัตุรัส · หมุนได้ด้วยตัวจับวงกลมหลังเลือก'
+        : tool === 'pen'
+        ? (drafting ? 'คลิก = มุมแหลม · คลิกค้างแล้วลาก = จุดโค้ง · คลิกจุดแรก/ดับเบิลคลิก/Enter ปิดรูป · Shift ล็อกมุม · Backspace ลบจุดล่าสุด · Esc ยกเลิก' : 'Pen: คลิกวางจุด หรือคลิกค้างแล้วลากเพื่อดึงเส้นโค้ง')
         : tool === 'circle'
         ? 'ลากจากจุดกึ่งกลางออกไป = วงกลม · Shift = วงรี · Alt ปิด snap'
         : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'

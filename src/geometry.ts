@@ -181,3 +181,34 @@ export function filletAll(pts: Vec[], r: number): Vec[] {
   }
   return out
 }
+
+// ================= Pen (เส้นโค้งเบซิเยร์) =================
+/** จุดยึดของ Pen: p = ตำแหน่ง, h = ด้ามจับขาออก (ขาเข้าเป็นด้านตรงข้ามแบบสมมาตร) */
+export interface PenAnchor { p: Vec; h?: Vec }
+export const handleIn = (a: PenAnchor): Vec | undefined => (a.h ? [2 * a.p[0] - a.h[0], 2 * a.p[1] - a.h[1]] : undefined)
+
+function bez(a: Vec, c1: Vec, c2: Vec, b: Vec, t: number): Vec {
+  const u = 1 - t
+  return [
+    u * u * u * a[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * b[0],
+    u * u * u * a[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * b[1],
+  ]
+}
+
+/** แปลงเส้น Pen เป็นรายการจุด (ช่วงตรงคงไว้เป็นจุดเดียว ช่วงโค้งแบ่งย่อยตามความยาว) */
+export function flattenPen(an: PenAnchor[], closed: boolean): Vec[] {
+  const n = an.length
+  const out: Vec[] = []
+  const segs = closed ? n : n - 1
+  for (let i = 0; i < segs; i++) {
+    const a = an[i], b = an[(i + 1) % n]
+    const c1 = a.h ?? a.p, c2 = handleIn(b) ?? b.p
+    out.push(a.p)
+    if (!a.h && !b.h) continue
+    const L = dist(a.p, c1) + dist(c1, c2) + dist(c2, b.p)
+    const k = Math.max(6, Math.min(40, Math.ceil(L / 6)))
+    for (let j = 1; j < k; j++) out.push(bez(a.p, c1, c2, b.p, j / k))
+  }
+  if (!closed && n) out.push(an[n - 1].p)
+  return out
+}

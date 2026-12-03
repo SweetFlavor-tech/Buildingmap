@@ -13,6 +13,7 @@ export interface UI {
   circleSides: number
   layers: { buildings: LayerState }
   showSettings: boolean
+  showHelp: boolean
 }
 
 export interface State {
@@ -47,6 +48,7 @@ let state: State = {
     circleSides: 32,
     layers: { buildings: { visible: true, locked: false, opacity: 1 } },
     showSettings: false,
+    showHelp: false,
   },
   past: [],
   future: [],

@@ -4,7 +4,9 @@ import type { Building, Role } from './types'
 import { commit, getState, isEditable, mapBuildings, setState, setUI, toast, useStore } from './store'
 import { bbox, ensureCW, filletAll, filletVertex, fmtM, fmtStuds, perimeter, roundV, signedArea, STUD_M } from './geometry'
 import { ROLES } from './constants'
-import { deleteSelection, duplicateSelection, mirrorSelection, patchSelected } from './actions'
+import { readModels } from './studio/store'
+import { align, arrangeGrid, copySelection, cutSelection, arrayDuplicate, deleteSelection, distribute, duplicateSelection, mirrorSelection, patchSelected, reorder, snapSelectionToGrid } from './actions'
+import type { AlignMode } from './actions'
 
 const MIXED = Symbol('mixed')
 function common<T>(list: Building[], f: (b: Building) => T): T | typeof MIXED {
@@ -128,13 +130,21 @@ export default function Panel() {
           <Row label="โน้ต">
             <Field multiline value={common(sel, (b) => b.note) as string} mixed={common(sel, (b) => b.note) === MIXED} onCommit={(v) => patchSelected({ note: v })} />
           </Row>
+          {sel.length === 1 && (
+            <a href={`#/studio?b=${encodeURIComponent(sel[0].id)}`} className="my-2 flex items-center justify-center gap-1.5 rounded-md border border-lumina bg-orange-50 px-3 py-1.5 text-sm font-semibold text-lumina-dark hover:bg-orange-100">
+              🧊 {readModels()[sel[0].id] ? 'แก้โมเดล 3D ของตึกนี้' : 'ออกแบบตึกนี้ใน 3D'}
+            </a>
+          )}
           {sel.length === 1 && <Geometry b={sel[0]} />}
           {sel.length === 1 && isEditable(sel[0]) && <Rounding b={sel[0]} vi={ui.selVertex?.id === sel[0].id ? ui.selVertex.i : null} />}
           {sel.length > 1 && (() => {
             const bb = bbox(sel.map((b) => b.points))
             return <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">ขอบเขตกลุ่ม {fmtStuds(bb.maxX - bb.minX)} × {fmtStuds(bb.maxZ - bb.minZ)} studs</div>
           })()}
+          <Arrange count={sel.length} />
           <div className="mt-2 flex flex-wrap gap-1.5">
+            <Btn onClick={() => copySelection()} title="Ctrl+C">คัดลอก</Btn>
+            <Btn onClick={cutSelection} title="Ctrl+X">ตัด</Btn>
             <Btn onClick={duplicateSelection} title="Ctrl+D">ทำสำเนา</Btn>
             <Btn onClick={() => mirrorSelection('x')}>สะท้อน ↔</Btn>
             <Btn onClick={() => mirrorSelection('z')}>สะท้อน ↕</Btn>
@@ -155,6 +165,69 @@ function Geometry({ b }: { b: Building }) {
       จุดยอด {b.points.length} · กว้าง×ลึก {fmtStuds(bb.maxX - bb.minX)} × {fmtStuds(bb.maxZ - bb.minZ)} studs<br />
       พื้นที่ {Math.round(A).toLocaleString()} studs² (≈ {Math.round(A * STUD_M * STUD_M).toLocaleString()} ตร.ม.)<br />
       เส้นรอบรูป {fmtStuds(P)} studs (≈ {fmtM(P)})
+    </div>
+  )
+}
+
+function AlignIcon({ mode }: { mode: AlignMode }) {
+  // แท่งสองแท่ง + เส้นอ้างอิง
+  const v = mode === 'left' || mode === 'hcenter' || mode === 'right'
+  const pos = { left: 2, hcenter: 9, right: 16, top: 2, vcenter: 9, bottom: 16 }[mode]
+  const bars = v
+    ? [[mode === 'left' ? 2 : mode === 'right' ? 16 - 10 : 9 - 5, 4, 10, 4], [mode === 'left' ? 2 : mode === 'right' ? 16 - 6 : 9 - 3, 11, 6, 4]]
+    : [[4, mode === 'top' ? 2 : mode === 'bottom' ? 16 - 10 : 9 - 5, 4, 10], [11, mode === 'top' ? 2 : mode === 'bottom' ? 16 - 6 : 9 - 3, 4, 6]]
+  return (
+    <svg width="18" height="18" viewBox="0 0 18 18">
+      {v ? <line x1={pos} y1={1} x2={pos} y2={17} stroke="#e0600a" strokeWidth={1.5} /> : <line x1={1} y1={pos} x2={17} y2={pos} stroke="#e0600a" strokeWidth={1.5} />}
+      {bars.map((b, i) => <rect key={i} x={b[0]} y={b[1]} width={b[2]} height={b[3]} rx={1} fill="#4b5260" />)}
+    </svg>
+  )
+}
+
+const ALIGNS: [AlignMode, string][] = [['left', 'ชิดซ้าย'], ['hcenter', 'กึ่งกลางแนวนอน'], ['right', 'ชิดขวา'], ['top', 'ชิดบน (เหนือ)'], ['vcenter', 'กึ่งกลางแนวตั้ง'], ['bottom', 'ชิดล่าง (ใต้)']]
+
+function Arrange({ count }: { count: number }) {
+  const [gap, setGap] = useState('')
+  const [cols, setCols] = useState('3')
+  const [gridGap, setGridGap] = useState('20')
+  const [nx, setNx] = useState('3')
+  const [nz, setNz] = useState('1')
+  const [arrGap, setArrGap] = useState('20')
+  const num = (v: string, d: number) => { const n = parseFloat(v); return isFinite(n) ? n : d }
+  const small = 'w-14 rounded-md border border-neutral-300 px-1.5 py-0.5 text-sm'
+  return (
+    <div className="my-2 rounded-md border border-neutral-200 p-2">
+      <div className="mb-1 flex items-baseline text-xs font-semibold text-neutral-600">จัดตำแหน่ง<span className="ml-auto font-normal text-neutral-400">{count > 1 ? 'เทียบกับกลุ่ม' : 'เทียบกับแผนที่'}</span></div>
+      <div className="grid grid-cols-6 gap-1">
+        {ALIGNS.map(([m, label]) => (
+          <button key={m} title={label} onClick={() => align(m)} className="flex h-8 items-center justify-center rounded-md border border-neutral-300 hover:border-lumina hover:bg-orange-50"><AlignIcon mode={m} /></button>
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+        <span className="text-neutral-600">กระจายระยะ</span>
+        <Btn onClick={() => distribute('x', gap === '' ? undefined : num(gap, 0))} title="ระยะห่างแนวนอนเท่ากัน">↔ แนวนอน</Btn>
+        <Btn onClick={() => distribute('z', gap === '' ? undefined : num(gap, 0))} title="ระยะห่างแนวตั้งเท่ากัน">↕ แนวตั้ง</Btn>
+        <label className="flex items-center gap-1">ห่าง<input className="w-20 rounded-md border border-neutral-300 px-1.5 py-0.5 text-sm" type="number" placeholder="อัตโนมัติ" value={gap} onChange={(e) => setGap(e.target.value)} />studs</label>
+      </div>
+      <details className="mt-2 text-xs">
+        <summary className="cursor-pointer text-neutral-600 select-none">จัดเป็นตาราง · สำเนาเป็นชุด · ปัดเข้ากริด</summary>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <label className="flex items-center gap-1">คอลัมน์<input className={small} type="number" min={1} value={cols} onChange={(e) => setCols(e.target.value)} /></label>
+          <label className="flex items-center gap-1">ห่าง<input className={small} type="number" min={0} value={gridGap} onChange={(e) => setGridGap(e.target.value)} /></label>
+          <Btn onClick={() => arrangeGrid(num(cols, 3), num(gridGap, 20))}>จัดเป็นตาราง</Btn>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <label className="flex items-center gap-1">สำเนา<input className={small} type="number" min={1} value={nx} onChange={(e) => setNx(e.target.value)} /></label>
+          ×<input className={small} type="number" min={1} value={nz} onChange={(e) => setNz(e.target.value)} />
+          <label className="flex items-center gap-1">ห่าง<input className={small} type="number" min={0} value={arrGap} onChange={(e) => setArrGap(e.target.value)} /></label>
+          <Btn onClick={() => arrayDuplicate(num(nx, 3), num(nz, 1), num(arrGap, 20))} title="ทำซ้ำสิ่งที่เลือกเป็นแถว/ตาราง (แนวนอน × แนวตั้ง)">สร้างชุด</Btn>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          <Btn onClick={snapSelectionToGrid}>ปัดจุดยอดเข้ากริด</Btn>
+          <Btn onClick={() => reorder('front')} title="Ctrl+]">ขึ้นบนสุด</Btn>
+          <Btn onClick={() => reorder('back')} title="Ctrl+[">ลงล่างสุด</Btn>
+        </div>
+      </details>
     </div>
   )
 }
@@ -207,7 +280,7 @@ function NoSelection() {
   return (
     <>
       <H>ผังเมือง</H>
-      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> วาดตึกหลายเหลี่ยม, <b>R</b> ตึกสี่เหลี่ยม, <b>C</b> ตึกวงกลม, <b>V</b> เลือก</p>
+      <p className="text-xs leading-5 text-neutral-500">ยังไม่ได้เลือกตึก — กด <b>P</b> ตึกหลายเหลี่ยม, <b>R</b> สี่เหลี่ยม, <b>C</b> วงกลม, <b>B</b> Pen, <b>V</b> เลือก · กด <b>?</b> ดูคีย์ลัดทั้งหมด</p>
       <div className="my-2 rounded-md bg-neutral-100 p-2 text-xs leading-6">
         ขนาดแผนที่ {doc.size.w} × {doc.size.h} studs (≈ {fmtM(doc.size.w)} × {fmtM(doc.size.h)})<br />
         ตึกทั้งหมด {doc.buildings.length} หลัง
