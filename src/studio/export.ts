@@ -18,8 +18,33 @@ function cframe(pos: V3, R: M3) {
     `<R00>${f(R[0])}</R00><R01>${f(R[1])}</R01><R02>${f(R[2])}</R02><R10>${f(R[3])}</R10><R11>${f(R[4])}</R11><R12>${f(R[5])}</R12><R20>${f(R[6])}</R20><R21>${f(R[7])}</R21><R22>${f(R[8])}</R22></CoordinateFrame>`
 }
 
-/** แปลงชิ้นของเราเป็นชิ้นของ Roblox (Prism แตกเป็น WedgePart คู่ละสามเหลี่ยม) */
+/** Roblox จำกัดขนาด Part ไม่เกิน 2048 studs ต่อด้าน */
+export const RBX_MAX_SIZE = 2048
+/** ชิ้นที่ยาวเกิน 2048 → ตัดเป็นท่อนเท่า ๆ กันตามแกนของชิ้นเอง (ใช้กับรูปที่เป็นการยืดตรง: Block / Prism / Cylinder ตามแกน Y, Block ตาม X/Z ด้วย) */
+export function splitOversize(p: Part): Part[] {
+  const R = eulerToM3(p.rot)
+  const axes: (0 | 1 | 2)[] = p.shape === 'Block' ? [0, 1, 2] : p.shape === 'Prism' || p.shape === 'Cylinder' ? [1] : []
+  for (const ax of axes) {
+    const L = p.size[ax]
+    if (L <= RBX_MAX_SIZE) continue
+    const n = Math.ceil(L / RBX_MAX_SIZE), seg = L / n
+    const dir: V3 = [0, 0, 0]; dir[ax] = 1
+    const wd = m3apply(R, dir)
+    const out: Part[] = []
+    for (let i = 0; i < n; i++) {
+      const size: V3 = [...p.size] as V3; size[ax] = seg
+      out.push(...splitOversize({ ...p, id: `${p.id}_${i + 1}`, name: `${p.name} (${i + 1}/${n})`, size, pos: v3.add(p.pos, v3.mul(wd, -L / 2 + seg * (i + 0.5))) }))
+    }
+    return out
+  }
+  return [p]
+}
+
+/** แปลงชิ้นของเราเป็นชิ้นของ Roblox (Prism แตกเป็น WedgePart คู่ละสามเหลี่ยม · ชิ้นยาวเกิน 2048 ถูกตัดเป็นท่อน) */
 export function toRbxParts(p: Part, offset: V3 = [0, 0, 0]): RbxPart[] {
+  return splitOversize(p).flatMap((q) => toRbxPartsOne(q, offset))
+}
+function toRbxPartsOne(p: Part, offset: V3 = [0, 0, 0]): RbxPart[] {
   const R = eulerToM3(p.rot)
   const pos = v3.add(p.pos, offset)
   if (p.shape === 'Block') return [{ cls: 'Part', shapeToken: 1, name: p.name, pos, R, size: p.size, src: p }]
