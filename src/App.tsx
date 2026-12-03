@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { MouseEvent as RMouseEvent, ReactNode } from 'react'
 import Canvas from './Canvas'
 import Studio from './studio/Studio'
 import World from './world/World'
@@ -7,6 +7,7 @@ import { loadAssets } from './studio/assets'
 import { readModels, saveIfDirty as saveStudio } from './studio/store'
 import { buildingParts, objectParts } from './world/util'
 import { toRbxmx } from './studio/export'
+import { canLinkGame, writeToGame } from './gamelink'
 import Panel from './Panel'
 import { commit, getState, loadDoc, redo, setState, setUI, undo, useStore } from './store'
 import type { SnapStep, Tool } from './types'
@@ -23,7 +24,7 @@ const TOOLS: { key: Tool; label: string; icon: string; kbd: string }[] = [
   { key: 'cut', label: 'ตัดช่องทาง', icon: '✂', kbd: 'S' },
 ]
 
-function TB({ children, onClick, on, title, disabled }: { children: ReactNode; onClick: () => void; on?: boolean; title?: string; disabled?: boolean }) {
+function TB({ children, onClick, on, title, disabled }: { children: ReactNode; onClick: (e: RMouseEvent) => void; on?: boolean; title?: string; disabled?: boolean }) {
   return (
     <button title={title} disabled={disabled} onClick={onClick}
       className={`flex h-8 items-center gap-1 rounded-md border px-2.5 text-sm whitespace-nowrap disabled:opacity-40 ${on ? 'border-lumina bg-orange-50 text-lumina-dark' : 'border-neutral-300 bg-white hover:bg-neutral-50'}`}>
@@ -135,16 +136,28 @@ export default function App() {
   }
   const fmtTime = (t: number) => new Date(t).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
-  const exportCity = () => {
+  const buildCity = () => {
     const d = getState().doc
     const models = readModels()
     const vis = d.buildings.filter((b) => !b.hidden)
     const list = vis.map((b) => ({ name: (b.name || b.id) + (models[b.id] ? '' : ' (blockout)'), parts: buildingParts(b, models, d.settings.floorHeight) }))
     for (const o of d.objects) list.push({ name: o.name, parts: objectParts(o) })
-    if (!list.length) { say('ผังยังไม่มีตึก'); return }
-    downloadText(toRbxmx(list, 'NEO LUMINA City'), `neolumina-city-${new Date().toISOString().slice(0, 10)}.rbxmx`, 'application/xml')
+    if (!list.length) { say('ผังยังไม่มีตึก'); return null }
     const nm = vis.filter((b) => models[b.id]).length
-    say(`ส่งออกทั้งเมือง ${vis.length} ตึก (ใช้โมเดล 3D ${nm} ตึก)${d.objects.length ? ` + วัตถุ ${d.objects.length} ชิ้น` : ''} — ลากไฟล์ใส่ Roblox Studio ได้เลย`)
+    const info = `${vis.length} ตึก (ใช้โมเดล 3D ${nm} ตึก)${d.objects.length ? ` + วัตถุ ${d.objects.length} ชิ้น` : ''}`
+    return { text: toRbxmx(list, 'NEO LUMINA City'), info }
+  }
+  const exportCity = () => {
+    const c = buildCity(); if (!c) return
+    downloadText(c.text, `neolumina-city-${new Date().toISOString().slice(0, 10)}.rbxmx`, 'application/xml')
+    say(`ส่งออกทั้งเมือง ${c.info} — ลากไฟล์ใส่ Roblox Studio ได้เลย`)
+  }
+  const sendToGame = async (repick: boolean) => {
+    const c = buildCity(); if (!c) return
+    try {
+      const name = await writeToGame(c.text, repick)
+      if (name) say(`ส่งเข้าเกมแล้ว → ${name} · ${c.info} (ถ้า rojo serve เปิดอยู่ Studio จะอัปเดตเอง)`)
+    } catch (e) { say('ส่งเข้าเกมไม่สำเร็จ: ' + (e as Error).message) }
   }
 
   const pendingBanner = (
@@ -198,6 +211,7 @@ export default function App() {
         <span className="mr-1 hidden text-xs whitespace-nowrap text-neutral-500 2xl:inline">{savedAt ? `บันทึก ${fmtTime(savedAt)}${dirty ? ' •' : ''}` : dirty ? 'ยังไม่ได้บันทึก' : ''}</span>
         <TB title="นำเข้าไฟล์ JSON" onClick={() => fileRef.current?.click()}>⬆ นำเข้า</TB>
         <TB title="คัดลอก JSON ไปคลิปบอร์ด" onClick={onCopy}>📋 คัดลอก</TB>
+        {canLinkGame() && <TB title="ส่งเมืองเข้าโปรเจกต์เกม (neolumina/src/map/City.rbxmx) — ครั้งแรกให้เลือกไฟล์ ครั้งต่อไปเขียนทับทันที · Shift+คลิก = เลือกไฟล์ใหม่" onClick={(e) => sendToGame(e.shiftKey)}>🔗 ส่งเข้าเกม</TB>}
         <TB title="ส่งออกทั้งเมืองเป็นไฟล์ Roblox (.rbxmx) — ตึกที่มีโมเดล 3D จะใช้โมเดล ที่เหลือเป็นก้อน blockout" onClick={exportCity}>🟧 .rbxmx</TB>
         <button onClick={onExport} className="flex h-8 items-center rounded-md bg-lumina px-3 text-sm font-semibold whitespace-nowrap text-white hover:bg-lumina-dark">⬇ ส่งออก JSON</button>
         <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = '' }} />
