@@ -11,6 +11,7 @@ import { ANGLE_STEP_DEG, SNAP_PX, roleColor } from './constants'
 import { footprintChanged, readModels } from './studio/store'
 import { cutByPath, polyArea, simplify } from './clip'
 import { noteModelRotation } from './actions'
+import { BgLayer, BgPanel, bgPointerDown, loadBg, setBg, useBg } from './background'
 import { copySelection, cutSelection, deleteSelection, duplicateSelection, heightStep, mirrorSelection, nudge, paste, reorder, rotateSelection, toggleFlag } from './actions'
 
 type Guide =
@@ -99,6 +100,9 @@ export default function Canvas() {
   const circleRef = useRef(circleDraft)
   circleRef.current = circleDraft
   const gest = useRef<Gesture | null>(null)
+  const bgDrag = useRef<{ sx: number; sz: number; ox: number; oz: number } | null>(null)
+  const bgState = useBg()
+  useEffect(() => { loadBg() }, [])
   const spaceDown = useRef(false)
   const lastDown = useRef({ t: 0, x: 0, y: 0 })
   const lastRaw = useRef<{ w: Vec; shift: boolean; alt: boolean } | null>(null)
@@ -283,6 +287,9 @@ export default function Canvas() {
       return
     }
     if (e.button !== 0) return
+    const bgr = bgPointerDown(w)
+    if (bgr === 'handled') return
+    if (bgr) { svgRef.current!.setPointerCapture(e.pointerId); bgDrag.current = bgr; return }
     svgRef.current!.setPointerCapture(e.pointerId)
     const st = getState()
     const tool = st.ui.tool
@@ -412,6 +419,7 @@ export default function Canvas() {
     setMouse(w)
     mouseRef.current = w
     lastRaw.current = { w, shift: e.shiftKey, alt: e.altKey }
+    if (bgDrag.current) { const d = bgDrag.current; setBg({ x: d.ox + w[0] - d.sx, z: d.oz + w[1] - d.sz }, false); return }
     const g = gest.current
     if (!g) { setSnapRes(previewFor(w, e.shiftKey, e.altKey)); return }
     const st = getState()
@@ -511,6 +519,7 @@ export default function Canvas() {
   const bendR = useRef(Infinity)
 
   const onPointerUp = (e: RPointerEvent<SVGSVGElement>) => {
+    if (bgDrag.current) { bgDrag.current = null; setBg({}); return }
     const g = gest.current
     gest.current = null
     if (!g) return
@@ -771,7 +780,7 @@ export default function Canvas() {
     return out
   }, [visible, view, ui.heightUnit, doc.settings.floorHeight, models])
 
-  const cursor = gest.current?.kind === 'pan' ? 'grabbing' : ui.tool === 'select' ? 'default' : ui.tool === 'cut' ? 'cell' : 'crosshair'
+  const cursor = gest.current?.kind === 'pan' ? 'grabbing' : bgState.url && bgState.mode === 'move' && !bgState.locked ? 'move' : bgState.url && bgState.mode === 'calib' ? 'crosshair' : ui.tool === 'select' ? 'default' : ui.tool === 'cut' ? 'cell' : 'crosshair'
   const preview = snapRes?.p
   const drawPts = ui.tool === 'polygon' && draft.length ? (preview ? [...draft, preview] : draft) : []
   const nearFirst = ui.tool === 'polygon' && draft.length >= 3 && preview && Math.hypot(S(draft[0])[0] - S(preview)[0], S(draft[0])[1] - S(preview)[1]) <= SNAP_PX
@@ -807,6 +816,9 @@ export default function Canvas() {
           </g>
         )}
         <rect x={view.x - half.w * view.s} y={view.y - half.h * view.s} width={doc.size.w * view.s} height={doc.size.h * view.s} fill="none" stroke="#555" strokeWidth={1.2} pointerEvents="none" />
+
+        {/* ภาพพื้นหลังลอกลาย */}
+        <BgLayer view={view} />
 
         {/* ตึก (พิกัดโลก) */}
         <g transform={`translate(${view.x} ${view.y}) scale(${view.s})`} opacity={layer.opacity} style={{ pointerEvents: ui.tool === 'select' && !layer.locked ? 'auto' : 'none' }}>
@@ -987,6 +999,7 @@ export default function Canvas() {
         <div>{scaleBar.n} studs ≈ {fmtM(scaleBar.n)}</div>
         <div className="ml-auto mt-0.5 h-1.5 border-x-2 border-b-2 border-neutral-800" style={{ width: scaleBar.px }} />
       </div>
+      <BgPanel mapW={doc.size.w} mapH={doc.size.h} say={toast} />
       <Hint tool={ui.tool} drafting={draft.length > 0 || pen.length > 0} />
       {ui.tool === 'cut' && (
         <label className="absolute top-12 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-red-400 bg-white px-2 py-1 text-xs shadow-sm">
