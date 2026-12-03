@@ -35,7 +35,7 @@ export interface Doc {
   extras: Record<string, unknown>
 }
 
-export type Tool = 'select' | 'polygon' | 'rect' | 'circle'
+export type Tool = 'select' | 'polygon' | 'rect'
 
 export interface LayerState {
   visible: boolean

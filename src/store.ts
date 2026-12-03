@@ -9,7 +9,6 @@ export interface UI {
   grid: boolean
   snap: SnapStep
   heightUnit: 'studs' | 'floors'
-  circleSides: number
   layers: { buildings: LayerState }
   showSettings: boolean
 }
@@ -42,7 +41,6 @@ let state: State = {
     grid: true,
     snap: 5,
     heightUnit: 'studs',
-    circleSides: 32,
     layers: { buildings: { visible: true, locked: false, opacity: 1 } },
     showSettings: false,
   },
