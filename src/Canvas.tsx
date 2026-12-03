@@ -21,6 +21,7 @@ type Guide =
   | { kind: 'edge'; a: Vec; b: Vec; at: Vec }
   | { kind: 'align'; at: Vec; lines: [Vec, Vec][] }
   | { kind: 'angle'; from: Vec; at: Vec }
+  | { kind: 'right'; at: Vec; a: Vec; b: Vec }
 
 interface SnapResult { p: Vec; guide?: Guide }
 
@@ -185,6 +186,20 @@ function collinearMove(base: Doc, ids: string[], dx: number, dz: number, tol: nu
     }
   }
   return best
+}
+
+/** Ctrl ค้างตอนลากจุดยอด = บังคับให้มุมนั้นเป็น 90° (จุดเลื่อนไปบนวงกลมที่มีเส้นผ่านศูนย์กลางเป็นจุดข้างเคียง — ทฤษฎีบทธาลีส) */
+function rightAnglePoint(pts: Vec[], i: number, raw: Vec): SnapResult | null {
+  const n = pts.length
+  if (n < 3) return null
+  const a = pts[(i - 1 + n) % n], b = pts[(i + 1) % n]
+  const c: Vec = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], r = Math.hypot(b[0] - a[0], b[1] - a[1]) / 2
+  if (r < 1e-6) return null
+  let v: Vec = [raw[0] - c[0], raw[1] - c[1]]
+  if (Math.hypot(v[0], v[1]) < 1e-6) v = [-(b[1] - a[1]), b[0] - a[0]]
+  const u = unit(v)
+  const p = roundV([c[0] + u[0] * r, c[1] + u[1] * r])
+  return { p, guide: { kind: 'right', at: p, a, b } }
 }
 
 export default function Canvas() {
@@ -571,9 +586,10 @@ export default function Canvas() {
         break
       }
       case 'vertex': {
-        const r = e.shiftKey && !e.altKey
+        const ra = (e.ctrlKey || e.metaKey) ? rightAnglePoint(st.doc.buildings.find((b) => b.id === g.id)?.points ?? [], g.i, w) : null
+        const r = ra ?? (e.shiftKey && !e.altKey
           ? rulerPoint(st.doc, w, { id: g.id, i: g.i }, (SNAP_PX * 1.5) / vref.current.s)
-          : snapPoint(w, { shift: false, alt: e.altKey, excl: { id: g.id, i: g.i } })
+          : snapPoint(w, { shift: false, alt: e.altKey, excl: { id: g.id, i: g.i } }))
         g.moved = true
         setSnapRes(r)
         liveDoc(mapBuildings(st.doc, [g.id], (b) => { const pts = [...b.points]; pts[g.i] = r.p; return { ...b, points: pts } }))
@@ -1064,6 +1080,12 @@ export default function Canvas() {
           const blue = '#14a3ff'
           if (gd.kind === 'vertex') { const q = S(gd.at); return <circle cx={q[0]} cy={q[1]} r={7} fill="none" stroke={blue} strokeWidth={2} pointerEvents="none" /> }
           if (gd.kind === 'edge') { const a = S(gd.a), b = S(gd.b), q = S(gd.at); return <g pointerEvents="none"><line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={blue} strokeWidth={3} strokeOpacity={0.7} /><rect x={q[0] - 4} y={q[1] - 4} width={8} height={8} fill="none" stroke={blue} strokeWidth={2} transform={`rotate(45 ${q[0]} ${q[1]})`} /></g> }
+          if (gd.kind === 'right') {
+            const p = S(gd.at), a = S(gd.a), b = S(gd.b)
+            const ua = unit([a[0] - p[0], a[1] - p[1]]), ub = unit([b[0] - p[0], b[1] - p[1]]), k = 12
+            const m1: Vec = [p[0] + ua[0] * k, p[1] + ua[1] * k], m2: Vec = [p[0] + ua[0] * k + ub[0] * k, p[1] + ua[1] * k + ub[1] * k], m3: Vec = [p[0] + ub[0] * k, p[1] + ub[1] * k]
+            return <g pointerEvents="none"><line x1={a[0]} y1={a[1]} x2={p[0]} y2={p[1]} stroke={blue} strokeWidth={2} strokeOpacity={0.6} /><line x1={b[0]} y1={b[1]} x2={p[0]} y2={p[1]} stroke={blue} strokeWidth={2} strokeOpacity={0.6} /><path d={`M${m1[0]} ${m1[1]}L${m2[0]} ${m2[1]}L${m3[0]} ${m3[1]}`} fill="none" stroke={blue} strokeWidth={2} /><text x={p[0] + 10} y={p[1] - 10} fontSize={11} fill={blue} stroke="#fff" strokeWidth={3} style={{ paintOrder: 'stroke' }}>90°</text></g>
+          }
           if (gd.kind === 'align') return <g pointerEvents="none">{gd.lines.map(([a, b], i) => { const p = S(a), q = S(b); return <line key={i} x1={p[0]} y1={p[1]} x2={q[0]} y2={q[1]} stroke={blue} strokeDasharray="5 4" /> })}</g>
           const f = S(gd.from), t = S(gd.at), dx = t[0] - f[0], dy = t[1] - f[1], L = Math.hypot(dx, dy) || 1
           return <line x1={f[0] - dx / L * 2000} y1={f[1] - dy / L * 2000} x2={f[0] + dx / L * 2000} y2={f[1] + dy / L * 2000} stroke={blue} strokeDasharray="6 4" strokeOpacity={0.8} pointerEvents="none" />
@@ -1187,6 +1209,6 @@ function Hint({ tool, drafting }: { tool: string; drafting: boolean }) {
         ? (drafting ? 'คลิก = มุมแหลม · คลิกค้างแล้วลาก = จุดโค้ง · คลิกจุดแรก/ดับเบิลคลิก/Enter ปิดรูป · Shift ล็อกมุม · Backspace ลบจุดล่าสุด · Esc ยกเลิก' : 'Pen: คลิกวางจุด หรือคลิกค้างแล้วลากเพื่อดึงเส้นโค้ง')
         : tool === 'circle'
         ? 'ลากจากจุดกึ่งกลางออกไป = วงกลม · Shift = วงรี · Alt ปิด snap'
-        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากตึก/จุดยอดแล้วกด Shift ค้าง = ไม้บรรทัด เรียงแนวกับตึกอื่น · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
+        : 'คลิกเลือก · Shift+คลิกหลายชิ้น · ลากตึก/จุดยอดแล้วกด Shift ค้าง = ไม้บรรทัด · ลากจุดยอด+Ctrl = มุม 90° · ลากกรอบ · ลากวงกลมกลางขอบ = ดัดโค้ง · ดับเบิลคลิกบนขอบ = เพิ่มจุด · คลิกขวาที่จุด = ลบ · Space+ลาก = เลื่อน'
   return <div className="pointer-events-none absolute top-2 left-1/2 max-w-[80%] -translate-x-1/2 rounded-md border border-neutral-300 bg-white/90 px-3 py-1 text-center text-xs text-neutral-600">{t}</div>
 }
